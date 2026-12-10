@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Implementation Plan (Single Source of Truth)
+    url: https://github.com/anushkadob99/Industrial-failure-forensics-ai/blob/main/docs/implementation_plan.md
+    about: Check milestones, issue numbers (#1-#26), and architecture rules before opening a new issue.
