@@ -11,6 +11,8 @@ Never commit or push feature work directly to `main`. Always branch from the lat
 - `docs/issue-<N>-<short-slug>` — Documentation updates
 - `test/issue-<N>-<short-slug>` — Test-only improvements
 
+- Never force-push or delete branches without explicit maintainer approval.
+
 ### Starting a New Issue
 ```powershell
 git checkout main
@@ -29,12 +31,22 @@ Keep commits focused on one issue using clear prefixes:
 
 ## 3. Local Windows Setup & Verification Commands
 
-Once Python 3.11 and `.venv` are configured (Issue #2 onward):
+Once Python 3.11 and `requirements.txt` are ready (Issue #2 onward):
 
 ```powershell
-# Activate virtual environment
+# Create virtual environment (first-time setup)
+py -3.11 -m venv .venv
+
+# Activate virtual environment in Windows PowerShell
 .venv\Scripts\Activate.ps1
 
+# Install project dependencies
+pip install -r requirements.txt
+```
+
+If PowerShell blocks script activation, run Command Prompt instead and activate with `.venv\Scripts\activate.bat`.
+
+```powershell
 # Check Python syntax across source, dashboard, and tests
 python -m compileall -q src dashboard tests
 

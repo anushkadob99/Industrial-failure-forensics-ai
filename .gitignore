@@ -23,6 +23,7 @@ coverage.xml
 # Environment variables and Streamlit secrets
 .env
 .env.*
+!.env.example
 .streamlit/secrets.toml
 
 # Local SQLite database files (never commit generated databases)
