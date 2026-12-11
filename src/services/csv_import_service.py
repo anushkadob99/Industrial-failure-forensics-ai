@@ -1,9 +1,10 @@
-"""CSV validation, preview, and confirmed import orchestration service."""
+"""CSV validation, duplicate prevention, preview, and import orchestration."""
 
 from __future__ import annotations
 
 import hashlib
 import io
+from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
@@ -72,6 +73,40 @@ def validate_csv_bytes(
     )
 
 
+def _normalize_utc(ts: datetime) -> datetime:
+    """Ensure a Python datetime is timezone-aware UTC."""
+    return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+
+
+def _partition_duplicates(
+    accepted_df: pd.DataFrame,
+    existing_keys: set[tuple[str, str, datetime]],
+) -> tuple[pd.DataFrame, int, int]:
+    """Separate unique rows from in-file and DB duplicate keys."""
+    seen_keys: set[tuple[str, str, datetime]] = set(existing_keys)
+    keep_mask: list[bool] = []
+    in_file_dups = 0
+    db_dups = 0
+
+    for _, row in accepted_df.iterrows():
+        key = (
+            str(row["machine_id"]),
+            str(row.get("device_channel", "default")),
+            _normalize_utc(row["timestamp_utc"].to_pydatetime()),
+        )
+        if key in existing_keys:
+            db_dups += 1
+            keep_mask.append(False)
+        elif key in seen_keys:
+            in_file_dups += 1
+            keep_mask.append(False)
+        else:
+            seen_keys.add(key)
+            keep_mask.append(True)
+
+    return accepted_df[keep_mask].copy(), db_dups, in_file_dups
+
+
 def preview_csv_import(
     raw_bytes: bytes,
     *,
@@ -79,7 +114,7 @@ def preview_csv_import(
     column_mapping: dict[str, str] | None = None,
     database_url: str | None = None,
 ) -> dict[str, Any]:
-    """Preview CSV validation results without writing any records to SQLite."""
+    """Preview CSV validation and duplicate status without writing to SQLite."""
     raw_df = parse_csv_bytes(raw_bytes)
     source_columns = [str(c).strip() for c in raw_df.columns]
     checksum = hashlib.sha256(raw_bytes).hexdigest()
@@ -88,12 +123,46 @@ def preview_csv_import(
         column_mapping=column_mapping,
         database_url=database_url,
     )
+
+    existing_import = None
+    db_dups = 0
+    in_file_dups = 0
+    if validation.is_valid_schema and validation.accepted_rows > 0:
+        accepted_df = validation.validated_df[
+            validation.validated_df["is_accepted"]
+        ].copy()
+        machine_ids = accepted_df["machine_id"].unique().tolist()
+        try:
+            init_db(database_url=database_url)
+            with get_session(database_url=database_url) as session:
+                existing_import = repo.get_data_import_by_checksum(session, checksum)
+                existing_keys = repo.find_existing_reading_keys(session, machine_ids)
+        except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+            raise CsvImportServiceError(
+                f"Unable to check duplicate ingestion state: {exc}"
+            ) from exc
+        _, db_dups, in_file_dups = _partition_duplicates(accepted_df, existing_keys)
+    else:
+        try:
+            init_db(database_url=database_url)
+            with get_session(database_url=database_url) as session:
+                existing_import = repo.get_data_import_by_checksum(session, checksum)
+        except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+            raise CsvImportServiceError(
+                f"Unable to check file checksum history: {exc}"
+            ) from exc
+
     return {
         "filename": filename,
         "checksum": checksum,
         "source_columns": source_columns,
         "column_mapping": column_mapping or {},
         "validation": validation,
+        "is_duplicate_file": existing_import is not None,
+        "duplicate_import_id": existing_import.id if existing_import else None,
+        "duplicate_rows_in_db": db_dups,
+        "duplicate_rows_in_file": in_file_dups,
+        "duplicate_rows": db_dups + in_file_dups,
         "total_rows": validation.total_rows,
         "accepted_rows": validation.accepted_rows,
         "flagged_rows": validation.flagged_rows,
@@ -120,7 +189,7 @@ def confirm_csv_import(
     source_label: str = "uploaded_csv",
     database_url: str | None = None,
 ) -> dict[str, Any]:
-    """Validate and persist an approved CSV upload inside a transaction."""
+    """Validate, deduplicate, and persist an approved CSV upload."""
     checksum = hashlib.sha256(raw_bytes).hexdigest()
     validation = validate_csv_bytes(
         raw_bytes,
@@ -149,6 +218,13 @@ def confirm_csv_import(
     try:
         init_db(database_url=database_url)
         with get_session(database_url=database_url) as session:
+            existing_import = repo.get_data_import_by_checksum(session, checksum)
+            if existing_import is not None:
+                raise CsvImportServiceError(
+                    f"Duplicate CSV file detected: checksum matches Import "
+                    f"#{existing_import.id} ('{existing_import.filename}')."
+                )
+
             machines_registered = 0
             if register_missing_machines:
                 cfg = default_sensor_config()
@@ -165,20 +241,32 @@ def confirm_csv_import(
                         )
                         machines_registered += 1
 
+            machine_ids = accepted_df["machine_id"].unique().tolist()
+            existing_keys = repo.find_existing_reading_keys(session, machine_ids)
+            unique_df, db_dups, in_file_dups = _partition_duplicates(
+                accepted_df, existing_keys
+            )
+            duplicate_rows_skipped = db_dups + in_file_dups
+            if unique_df.empty:
+                raise CsvImportServiceError(
+                    "All accepted rows already exist for the same "
+                    "(machine_id, device_channel, timestamp); 0 new rows inserted."
+                )
+
             imp = repo.create_data_import(
                 session,
                 filename=filename,
                 source_label=source_label,
                 checksum=checksum,
                 total_rows=validation.total_rows,
-                accepted_rows=validation.accepted_rows,
-                flagged_rows=validation.flagged_rows,
-                rejected_rows=validation.rejected_rows,
+                accepted_rows=len(unique_df),
+                flagged_rows=int((unique_df["quality_flag"] == "flagged").sum()),
+                rejected_rows=validation.rejected_rows + duplicate_rows_skipped,
             )
 
             rows_to_insert: list[dict[str, Any]] = []
-            for _, row in accepted_df.iterrows():
-                ts_val = row["timestamp_utc"].to_pydatetime()
+            for _, row in unique_df.iterrows():
+                ts_val = _normalize_utc(row["timestamp_utc"].to_pydatetime())
                 failure_val = row.get("failure_label")
                 failure_label = (
                     None
@@ -198,7 +286,7 @@ def confirm_csv_import(
                 for sensor in SENSOR_COLUMNS:
                     payload[sensor] = (
                         _optional_float(row[sensor])
-                        if sensor in accepted_df.columns
+                        if sensor in unique_df.columns
                         else None
                     )
                 rows_to_insert.append(payload)
@@ -211,12 +299,15 @@ def confirm_csv_import(
                 "source_label": source_label,
                 "checksum": checksum,
                 "total_rows": validation.total_rows,
-                "accepted_rows": validation.accepted_rows,
-                "flagged_rows": validation.flagged_rows,
+                "accepted_rows": len(unique_df),
+                "flagged_rows": int((unique_df["quality_flag"] == "flagged").sum()),
                 "rejected_rows": validation.rejected_rows,
+                "duplicate_rows_skipped": duplicate_rows_skipped,
                 "inserted_rows": len(rows_to_insert),
                 "machines_registered": machines_registered,
             }
+    except CsvImportServiceError:
+        raise
     except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
         raise CsvImportServiceError(f"Failed to import CSV data: {exc}") from exc
 

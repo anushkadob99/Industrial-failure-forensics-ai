@@ -63,15 +63,23 @@ def render_data_upload_page() -> None:
                 st.error(err)
             return
 
-        st.success(
-            "Preview generated (no database records written yet). "
-            f"Mapped overrides: `{len(column_mapping)}`."
-        )
-        c1, c2, c3, c4 = st.columns(4)
+        if preview["is_duplicate_file"]:
+            st.error(
+                f"Duplicate file detected: SHA-256 checksum matches existing Import "
+                f"#{preview['duplicate_import_id']}. Re-importing identical files is blocked."
+            )
+        else:
+            st.success(
+                "Preview generated (no database records written yet). "
+                f"Mapped overrides: `{len(column_mapping)}`."
+            )
+
+        c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Total Rows", preview["total_rows"])
         c2.metric("Accepted Rows", preview["accepted_rows"])
         c3.metric("Flagged Rows", preview["flagged_rows"])
         c4.metric("Rejected Rows", preview["rejected_rows"])
+        c5.metric("Duplicate Keys", preview["duplicate_rows"])
 
         register_missing = False
         if preview["unregistered_machines"]:
@@ -109,7 +117,8 @@ def render_data_upload_page() -> None:
                 st.success(
                     f"Imported {summary['inserted_rows']} rows from `{summary['filename']}` "
                     f"(Import #{summary['import_id']}, Flagged: {summary['flagged_rows']}, "
-                    f"Rejected: {summary['rejected_rows']})."
+                    f"Rejected: {summary['rejected_rows']}, "
+                    f"Duplicates skipped: {summary['duplicate_rows_skipped']})."
                 )
             except CsvImportServiceError as exc:
                 st.error(str(exc))
