@@ -1,0 +1,594 @@
+"""Repository data-access functions for all 9 Forensics SQLite tables."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from src.database.models import (
+    Anomaly,
+    DataImport,
+    GeneratedReport,
+    Investigation,
+    InvestigationEvidence,
+    Machine,
+    MaintenanceRecord,
+    ModelRun,
+    SensorReading,
+    utc_now,
+)
+
+
+class RepositoryError(Exception):
+    """Base exception for database repository errors."""
+
+
+class RecordNotFoundError(RepositoryError):
+    """Raised when an expected database record does not exist."""
+
+
+class DuplicateRecordError(RepositoryError):
+    """Raised when a unique constraint prevents inserting a duplicate record."""
+
+
+class ForeignKeyViolationError(RepositoryError):
+    """Raised when a referenced parent record does not exist."""
+
+
+class DeleteRestrictedError(RepositoryError):
+    """Raised when deleting a record is blocked by dependent child records."""
+
+
+def _commit_or_rollback(session: Session, action: str) -> None:
+    """Commit the current transaction or rollback and raise a typed error."""
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        msg = str(exc.orig or exc).lower()
+        if "unique constraint" in msg or "unique" in msg:
+            raise DuplicateRecordError(f"Duplicate record while trying to {action}.") from exc
+        if "foreign key" in msg:
+            raise ForeignKeyViolationError(
+                f"Invalid or restricted foreign key while trying to {action}."
+            ) from exc
+        raise RepositoryError(f"Integrity error while trying to {action}: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Machines
+# ---------------------------------------------------------------------------
+def create_machine(
+    session: Session,
+    *,
+    machine_id: str,
+    name: str,
+    machine_type: str,
+    location: str | None = None,
+    installation_date: Any | None = None,
+    sensor_config_json: dict[str, Any] | None = None,
+    notes: str | None = None,
+    enabled: bool = True,
+) -> Machine:
+    """Register a new machine and persist it."""
+    machine = Machine(
+        machine_id=machine_id.strip(),
+        name=name.strip(),
+        machine_type=machine_type.strip(),
+        location=location.strip() if location else None,
+        installation_date=installation_date,
+        sensor_config_json=sensor_config_json,
+        notes=notes,
+        enabled=enabled,
+    )
+    session.add(machine)
+    _commit_or_rollback(session, f"create machine '{machine_id}'")
+    session.refresh(machine)
+    return machine
+
+
+def get_machine(session: Session, machine_id: str) -> Machine | None:
+    """Retrieve a machine by business `machine_id` or return None."""
+    stmt = select(Machine).where(Machine.machine_id == machine_id)
+    return session.scalar(stmt)
+
+
+def list_machines(
+    session: Session, *, enabled_only: bool = False
+) -> list[Machine]:
+    """List registered machines ordered by `machine_id`."""
+    stmt = select(Machine).order_by(Machine.machine_id.asc())
+    if enabled_only:
+        stmt = stmt.where(Machine.enabled.is_(True))
+    return list(session.scalars(stmt).all())
+
+
+def update_machine(
+    session: Session, machine_id: str, **fields: Any
+) -> Machine:
+    """Update allowed fields on an existing machine."""
+    machine = get_machine(session, machine_id)
+    if machine is None:
+        raise RecordNotFoundError(f"Machine '{machine_id}' not found.")
+    allowed = {
+        "name",
+        "machine_type",
+        "location",
+        "installation_date",
+        "sensor_config_json",
+        "notes",
+        "enabled",
+    }
+    for key, value in fields.items():
+        if key not in allowed:
+            raise ValueError(f"Unsupported machine update field: '{key}'")
+        setattr(machine, key, value)
+    _commit_or_rollback(session, f"update machine '{machine_id}'")
+    session.refresh(machine)
+    return machine
+
+
+def set_machine_enabled(
+    session: Session, machine_id: str, *, enabled: bool
+) -> Machine:
+    """Enable or archive a machine without deleting historical records."""
+    return update_machine(session, machine_id, enabled=enabled)
+
+
+def delete_machine(session: Session, machine_id: str) -> None:
+    """Delete a machine only if no dependent records block removal."""
+    machine = get_machine(session, machine_id)
+    if machine is None:
+        raise RecordNotFoundError(f"Machine '{machine_id}' not found.")
+    session.delete(machine)
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise DeleteRestrictedError(
+            f"Cannot delete machine '{machine_id}' because dependent records exist. "
+            "Archive it instead by setting enabled=False."
+        ) from exc
+
+
+# ---------------------------------------------------------------------------
+# Data Imports
+# ---------------------------------------------------------------------------
+def create_data_import(
+    session: Session,
+    *,
+    filename: str,
+    source_label: str,
+    checksum: str,
+    total_rows: int = 0,
+    accepted_rows: int = 0,
+    flagged_rows: int = 0,
+    rejected_rows: int = 0,
+) -> DataImport:
+    """Create a data import audit record."""
+    record = DataImport(
+        filename=filename,
+        source_label=source_label,
+        checksum=checksum,
+        total_rows=total_rows,
+        accepted_rows=accepted_rows,
+        flagged_rows=flagged_rows,
+        rejected_rows=rejected_rows,
+    )
+    session.add(record)
+    _commit_or_rollback(session, f"create data import '{filename}'")
+    session.refresh(record)
+    return record
+
+
+def get_data_import(session: Session, import_id: int) -> DataImport | None:
+    """Retrieve a data import by primary key."""
+    return session.get(DataImport, import_id)
+
+
+def get_data_import_by_checksum(
+    session: Session, checksum: str
+) -> DataImport | None:
+    """Look up an import batch by SHA-256 checksum."""
+    stmt = select(DataImport).where(DataImport.checksum == checksum)
+    return session.scalar(stmt)
+
+
+def list_data_imports(
+    session: Session, *, source_label: str | None = None
+) -> list[DataImport]:
+    """List data import batches newest first."""
+    stmt = select(DataImport).order_by(DataImport.imported_at.desc(), DataImport.id.desc())
+    if source_label is not None:
+        stmt = stmt.where(DataImport.source_label == source_label)
+    return list(session.scalars(stmt).all())
+
+
+# ---------------------------------------------------------------------------
+# Sensor Readings
+# ---------------------------------------------------------------------------
+def bulk_create_sensor_readings(
+    session: Session, readings: Sequence[dict[str, Any]]
+) -> list[SensorReading]:
+    """Insert a batch of sensor reading dictionaries inside one transaction."""
+    objs = [SensorReading(**row) for row in readings]
+    session.add_all(objs)
+    _commit_or_rollback(session, "bulk insert sensor readings")
+    return objs
+
+
+def list_sensor_readings(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+    device_channel: str | None = None,
+    limit: int | None = None,
+) -> list[SensorReading]:
+    """Query sensor readings chronologically with optional machine/time filters."""
+    stmt = select(SensorReading).order_by(
+        SensorReading.timestamp.asc(), SensorReading.id.asc()
+    )
+    if machine_id is not None:
+        stmt = stmt.where(SensorReading.machine_id == machine_id)
+    if start_ts is not None:
+        stmt = stmt.where(SensorReading.timestamp >= start_ts)
+    if end_ts is not None:
+        stmt = stmt.where(SensorReading.timestamp <= end_ts)
+    if device_channel is not None:
+        stmt = stmt.where(SensorReading.device_channel == device_channel)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(session.scalars(stmt).all())
+
+
+def count_sensor_readings(
+    session: Session, *, machine_id: str | None = None
+) -> int:
+    """Count stored sensor readings optionally filtered by machine."""
+    stmt = select(func.count(SensorReading.id))
+    if machine_id is not None:
+        stmt = stmt.where(SensorReading.machine_id == machine_id)
+    return int(session.scalar(stmt) or 0)
+
+
+def get_latest_reading_timestamp(
+    session: Session, *, machine_id: str | None = None
+) -> datetime | None:
+    """Return the newest reading timestamp globally or for a machine."""
+    stmt = select(func.max(SensorReading.timestamp))
+    if machine_id is not None:
+        stmt = stmt.where(SensorReading.machine_id == machine_id)
+    return session.scalar(stmt)
+
+
+# ---------------------------------------------------------------------------
+# Model Runs & Anomalies
+# ---------------------------------------------------------------------------
+def create_model_run(
+    session: Session,
+    *,
+    model_name: str,
+    model_version: str,
+    machine_id: str | None = None,
+    random_seed: int | None = None,
+    train_start: datetime | None = None,
+    train_end: datetime | None = None,
+    feature_schema_json: dict[str, Any] | None = None,
+    metrics_json: dict[str, Any] | None = None,
+    artifact_path: str | None = None,
+) -> ModelRun:
+    """Persist metadata and metrics for a trained/evaluated model run."""
+    run = ModelRun(
+        machine_id=machine_id,
+        model_name=model_name,
+        model_version=model_version,
+        random_seed=random_seed,
+        train_start=train_start,
+        train_end=train_end,
+        feature_schema_json=feature_schema_json,
+        metrics_json=metrics_json,
+        artifact_path=artifact_path,
+    )
+    session.add(run)
+    _commit_or_rollback(session, f"create model run '{model_name}'")
+    session.refresh(run)
+    return run
+
+
+def get_model_run(session: Session, run_id: int) -> ModelRun | None:
+    """Retrieve a model run by ID."""
+    return session.get(ModelRun, run_id)
+
+
+def list_model_runs(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    model_name: str | None = None,
+) -> list[ModelRun]:
+    """List model runs newest first."""
+    stmt = select(ModelRun).order_by(ModelRun.created_at.desc(), ModelRun.id.desc())
+    if machine_id is not None:
+        stmt = stmt.where(ModelRun.machine_id == machine_id)
+    if model_name is not None:
+        stmt = stmt.where(ModelRun.model_name == model_name)
+    return list(session.scalars(stmt).all())
+
+
+def bulk_create_anomalies(
+    session: Session, anomalies: Sequence[dict[str, Any]]
+) -> list[Anomaly]:
+    """Persist detected anomaly records inside one transaction."""
+    objs = [Anomaly(**row) for row in anomalies]
+    session.add_all(objs)
+    _commit_or_rollback(session, "bulk insert anomalies")
+    return objs
+
+
+def get_anomaly(session: Session, anomaly_id: int) -> Anomaly | None:
+    """Retrieve an anomaly by primary key."""
+    return session.get(Anomaly, anomaly_id)
+
+
+def list_anomalies(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+    review_status: str | None = None,
+    only_flagged: bool = False,
+) -> list[Anomaly]:
+    """List anomalies chronologically with optional filters."""
+    stmt = select(Anomaly).order_by(Anomaly.timestamp.asc(), Anomaly.id.asc())
+    if machine_id is not None:
+        stmt = stmt.where(Anomaly.machine_id == machine_id)
+    if start_ts is not None:
+        stmt = stmt.where(Anomaly.timestamp >= start_ts)
+    if end_ts is not None:
+        stmt = stmt.where(Anomaly.timestamp <= end_ts)
+    if review_status is not None:
+        stmt = stmt.where(Anomaly.review_status == review_status)
+    if only_flagged:
+        stmt = stmt.where(Anomaly.is_anomaly.is_(True))
+    return list(session.scalars(stmt).all())
+
+
+def update_anomaly_review(
+    session: Session,
+    anomaly_id: int,
+    *,
+    review_status: str,
+    reviewer_notes: str | None = None,
+) -> Anomaly:
+    """Update investigator review status and notes on an anomaly."""
+    anomaly = get_anomaly(session, anomaly_id)
+    if anomaly is None:
+        raise RecordNotFoundError(f"Anomaly #{anomaly_id} not found.")
+    anomaly.review_status = review_status
+    if reviewer_notes is not None:
+        anomaly.reviewer_notes = reviewer_notes
+    _commit_or_rollback(session, f"update anomaly #{anomaly_id}")
+    session.refresh(anomaly)
+    return anomaly
+
+
+# ---------------------------------------------------------------------------
+# Investigations, Evidence, Maintenance, and Reports
+# ---------------------------------------------------------------------------
+def create_investigation(
+    session: Session,
+    *,
+    machine_id: str,
+    title: str,
+    incident_start: datetime,
+    incident_end: datetime,
+    status: str = "open",
+    observed_symptoms: str | None = None,
+    notes: str | None = None,
+) -> Investigation:
+    """Create a failure investigation case."""
+    inv = Investigation(
+        machine_id=machine_id,
+        title=title.strip(),
+        incident_start=incident_start,
+        incident_end=incident_end,
+        status=status,
+        observed_symptoms=observed_symptoms,
+        notes=notes,
+    )
+    session.add(inv)
+    _commit_or_rollback(session, f"create investigation '{title}'")
+    session.refresh(inv)
+    return inv
+
+
+def get_investigation(
+    session: Session, investigation_id: int
+) -> Investigation | None:
+    """Retrieve an investigation case by ID."""
+    return session.get(Investigation, investigation_id)
+
+
+def list_investigations(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    status: str | None = None,
+) -> list[Investigation]:
+    """List investigations newest first."""
+    stmt = select(Investigation).order_by(
+        Investigation.created_at.desc(), Investigation.id.desc()
+    )
+    if machine_id is not None:
+        stmt = stmt.where(Investigation.machine_id == machine_id)
+    if status is not None:
+        stmt = stmt.where(Investigation.status == status)
+    return list(session.scalars(stmt).all())
+
+
+def update_investigation(
+    session: Session, investigation_id: int, **fields: Any
+) -> Investigation:
+    """Update fields and audit timestamp on an existing investigation."""
+    inv = get_investigation(session, investigation_id)
+    if inv is None:
+        raise RecordNotFoundError(f"Investigation #{investigation_id} not found.")
+    allowed = {
+        "title",
+        "incident_start",
+        "incident_end",
+        "status",
+        "observed_symptoms",
+        "notes",
+        "reviewed_by",
+        "reviewed_at",
+    }
+    for key, value in fields.items():
+        if key not in allowed:
+            raise ValueError(f"Unsupported investigation field: '{key}'")
+        setattr(inv, key, value)
+    inv.updated_at = utc_now()
+    _commit_or_rollback(session, f"update investigation #{investigation_id}")
+    session.refresh(inv)
+    return inv
+
+
+def delete_investigation(session: Session, investigation_id: int) -> None:
+    """Delete an investigation case and its cascaded evidence/reports."""
+    inv = get_investigation(session, investigation_id)
+    if inv is None:
+        raise RecordNotFoundError(f"Investigation #{investigation_id} not found.")
+    session.delete(inv)
+    _commit_or_rollback(session, f"delete investigation #{investigation_id}")
+
+
+def add_investigation_evidence(
+    session: Session,
+    *,
+    investigation_id: int,
+    evidence_type: str,
+    description: str,
+    stance: str = "supporting",
+    reading_id: int | None = None,
+    anomaly_id: int | None = None,
+    created_by: str = "system",
+) -> InvestigationEvidence:
+    """Attach a structured evidence item to an investigation."""
+    item = InvestigationEvidence(
+        investigation_id=investigation_id,
+        evidence_type=evidence_type,
+        description=description,
+        stance=stance,
+        reading_id=reading_id,
+        anomaly_id=anomaly_id,
+        created_by=created_by,
+    )
+    session.add(item)
+    _commit_or_rollback(session, f"add evidence to investigation #{investigation_id}")
+    session.refresh(item)
+    return item
+
+
+def list_investigation_evidence(
+    session: Session, investigation_id: int
+) -> list[InvestigationEvidence]:
+    """List evidence items for an investigation chronologically."""
+    stmt = (
+        select(InvestigationEvidence)
+        .where(InvestigationEvidence.investigation_id == investigation_id)
+        .order_by(InvestigationEvidence.created_at.asc(), InvestigationEvidence.id.asc())
+    )
+    return list(session.scalars(stmt).all())
+
+
+def delete_investigation_evidence(
+    session: Session, evidence_id: int
+) -> None:
+    """Delete a single evidence item by ID."""
+    item = session.get(InvestigationEvidence, evidence_id)
+    if item is None:
+        raise RecordNotFoundError(f"Evidence #{evidence_id} not found.")
+    session.delete(item)
+    _commit_or_rollback(session, f"delete evidence #{evidence_id}")
+
+
+def create_maintenance_record(
+    session: Session,
+    *,
+    machine_id: str,
+    event_date: datetime,
+    action: str,
+    notes: str | None = None,
+    downtime_minutes: float = 0.0,
+) -> MaintenanceRecord:
+    """Record a maintenance or recovery event for a machine."""
+    rec = MaintenanceRecord(
+        machine_id=machine_id,
+        event_date=event_date,
+        action=action,
+        notes=notes,
+        downtime_minutes=downtime_minutes,
+    )
+    session.add(rec)
+    _commit_or_rollback(session, f"create maintenance record for '{machine_id}'")
+    session.refresh(rec)
+    return rec
+
+
+def list_maintenance_records(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+) -> list[MaintenanceRecord]:
+    """List maintenance records chronologically."""
+    stmt = select(MaintenanceRecord).order_by(MaintenanceRecord.event_date.asc())
+    if machine_id is not None:
+        stmt = stmt.where(MaintenanceRecord.machine_id == machine_id)
+    if start_ts is not None:
+        stmt = stmt.where(MaintenanceRecord.event_date >= start_ts)
+    if end_ts is not None:
+        stmt = stmt.where(MaintenanceRecord.event_date <= end_ts)
+    return list(session.scalars(stmt).all())
+
+
+def create_generated_report(
+    session: Session,
+    *,
+    investigation_id: int,
+    report_type: str,
+    file_path: str,
+    report_version: str = "1.0",
+) -> GeneratedReport:
+    """Persist metadata for a generated PDF or CSV report."""
+    rep = GeneratedReport(
+        investigation_id=investigation_id,
+        report_type=report_type,
+        file_path=file_path,
+        report_version=report_version,
+    )
+    session.add(rep)
+    _commit_or_rollback(session, f"create report metadata for #{investigation_id}")
+    session.refresh(rep)
+    return rep
+
+
+def list_generated_reports(
+    session: Session, *, investigation_id: int | None = None
+) -> list[GeneratedReport]:
+    """List generated reports newest first."""
+    stmt = select(GeneratedReport).order_by(
+        GeneratedReport.generated_at.desc(), GeneratedReport.id.desc()
+    )
+    if investigation_id is not None:
+        stmt = stmt.where(GeneratedReport.investigation_id == investigation_id)
+    return list(session.scalars(stmt).all())
