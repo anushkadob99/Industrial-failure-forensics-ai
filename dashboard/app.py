@@ -19,6 +19,7 @@ from dashboard.pages.investigations import render_investigations_page
 from dashboard.pages.machines import render_machines_page
 from dashboard.pages.monitoring import render_monitoring_page
 from dashboard.pages.overview import render_overview_page
+from dashboard.pages.what_if import render_what_if_page
 from src.config import APP_TITLE
 from src.services import monitoring_service
 from src.services.monitoring_service import MonitoringServiceError
@@ -49,6 +50,7 @@ def main() -> None:
         st.Page(render_anomaly_analysis_page, title="Anomaly Detection"),
         st.Page(render_investigations_page, title="Investigations"),
         st.Page(render_event_timeline_page, title="Event Timeline"),
+        st.Page(render_what_if_page, title="What-If Simulator"),
     ]
     nav = st.navigation(pages)
     nav.run()

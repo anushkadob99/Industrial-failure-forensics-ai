@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -30,6 +31,8 @@ from src.forensics.relationships import (
     compute_sensor_relationships,
 )
 from src.forensics.root_cause import score_root_cause_hypotheses
+from src.forensics.what_if import HYPOTHETICAL_LABEL, run_what_if_simulation
+from src.ml.model_registry import load_model_artifact
 from src.utils.freshness import assess_data_quality
 
 VALID_CASE_STATUSES = ("open", "in_review", "closed")
@@ -871,7 +874,122 @@ def analyze_case_relationships(
         ) from exc
 
 
+def _load_latest_model_bundle(
+    session: Any, *, machine_id: str, model_name: str
+) -> dict[str, Any] | None:
+    """Safely load latest persisted model artifact on disk if available."""
+    runs = repo.list_model_runs(session, machine_id=machine_id, model_name=model_name)
+    if not runs and model_name == "random_forest":
+        runs = repo.list_model_runs(session, model_name=model_name)
+    for run in runs:
+        if not run.artifact_path:
+            continue
+        p = Path(run.artifact_path)
+        if p.is_file():
+            try:
+                loaded = load_model_artifact(p)
+                if isinstance(loaded, dict):
+                    return loaded
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def simulate_what_if_scenario(
+    machine_id: str,
+    *,
+    adjustments: dict[str, dict[str, float]] | None = None,
+    investigation_id: int | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+    include_models: bool = True,
+    window: int = 6,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Run non-destructive what-if comparison on stored telemetry (read-only DB access)."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            machine = repo.get_machine(session, machine_id)
+            if machine is None:
+                raise InvestigationServiceError(f"Machine '{machine_id}' not found.")
+            sensor_cfg = (
+                machine.sensor_config_json
+                if isinstance(machine.sensor_config_json, dict)
+                else None
+            )
+            win_start = _to_utc(start_ts) if start_ts is not None else None
+            win_end = _to_utc(end_ts) if end_ts is not None else None
+            if investigation_id is not None:
+                inv = repo.get_investigation(session, investigation_id)
+                if inv is None:
+                    raise InvestigationServiceError(
+                        f"Investigation case #{investigation_id} not found."
+                    )
+                win_start = _to_utc(inv.incident_start)
+                win_end = _to_utc(inv.incident_end)
+
+            readings = repo.list_sensor_readings(
+                session,
+                machine_id=machine_id,
+                start_ts=win_start,
+                end_ts=win_end,
+            )
+            if not readings:
+                raise InvestigationServiceError(
+                    f"No sensor readings available for '{machine_id}' in the selected window."
+                )
+
+            readings_df = pd.DataFrame(
+                [
+                    {
+                        "reading_id": r.id,
+                        "machine_id": r.machine_id,
+                        "timestamp": _to_utc(r.timestamp),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                    }
+                    for r in readings
+                ]
+            )
+
+            anom_artifact = (
+                _load_latest_model_bundle(
+                    session, machine_id=machine_id, model_name="isolation_forest"
+                )
+                if include_models
+                else None
+            )
+            clf_artifact = (
+                _load_latest_model_bundle(
+                    session, machine_id=machine_id, model_name="random_forest"
+                )
+                if include_models
+                else None
+            )
+
+            return run_what_if_simulation(
+                readings_df,
+                adjustments=adjustments,
+                sensor_config=sensor_cfg,
+                anomaly_artifact=anom_artifact,
+                classifier_artifact=clf_artifact,
+                window=window,
+            )
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"What-if simulation failed: {exc}"
+        ) from exc
+
+
 __all__ = [
+    "HYPOTHETICAL_LABEL",
     "TIMELINE_STAGES",
     "VALID_CASE_STATUSES",
     "VALID_CORRELATION_METHODS",
@@ -891,5 +1009,6 @@ __all__ = [
     "list_case_evidence",
     "list_cases",
     "remove_evidence",
+    "simulate_what_if_scenario",
     "update_case",
 ]
