@@ -11,6 +11,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from src.database import repository as repo
 from src.database.connection import get_session, init_db
 from src.database.models import Anomaly, SensorReading
+from src.forensics.event_reconstruction import (
+    TIMELINE_STAGES,
+    decode_manual_event,
+    encode_manual_event,
+    reconstruct_event_timeline,
+)
 from src.forensics.evidence import (
     VALID_EVIDENCE_STANCES,
     VALID_EVIDENCE_TYPES,
@@ -514,6 +520,200 @@ def remove_evidence(
         ) from exc
 
 
+def get_case_timeline(
+    investigation_id: int,
+    *,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Reconstruct chronological incident timeline with gaps and manual edits."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            inv = repo.get_investigation(session, investigation_id)
+            if inv is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            machine = repo.get_machine(session, inv.machine_id)
+            sensor_cfg = (
+                machine.sensor_config_json
+                if machine and isinstance(machine.sensor_config_json, dict)
+                else None
+            )
+            start_utc = _to_utc(inv.incident_start)
+            end_utc = _to_utc(inv.incident_end)
+            readings = repo.list_sensor_readings(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=start_utc,
+                end_ts=end_utc,
+            )
+            anomalies = repo.list_anomalies(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=start_utc,
+                end_ts=end_utc,
+                only_flagged=True,
+            )
+            maint = repo.list_maintenance_records(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=start_utc,
+                end_ts=end_utc + pd.Timedelta(hours=12),
+            )
+            ev_rows = repo.list_investigation_evidence(session, investigation_id)
+
+            readings_df = pd.DataFrame(
+                [
+                    {
+                        "reading_id": r.id,
+                        "timestamp": _to_utc(r.timestamp),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                    }
+                    for r in readings
+                ]
+            )
+            anom_dicts = [
+                {
+                    "id": a.id,
+                    "timestamp": _to_utc(a.timestamp),
+                    "anomaly_score": a.anomaly_score,
+                    "detector_version": a.detector_version,
+                    "review_status": a.review_status,
+                }
+                for a in anomalies
+            ]
+            maint_dicts = [
+                {
+                    "id": m.id,
+                    "event_date": _to_utc(m.event_date),
+                    "action": m.action,
+                    "notes": m.notes,
+                    "downtime_minutes": m.downtime_minutes,
+                }
+                for m in maint
+            ]
+            manual_dicts = [
+                {
+                    "id": e.id,
+                    "description": e.description,
+                    "created_by": e.created_by,
+                    "created_at": _to_utc(e.created_at),
+                }
+                for e in ev_rows
+                if e.evidence_type == "timeline_event"
+            ]
+            dq = assess_data_quality(readings_df)
+            timeline = reconstruct_event_timeline(
+                readings_df,
+                sensor_config=sensor_cfg,
+                anomalies=anom_dicts,
+                maintenance_records=maint_dicts,
+                manual_events=manual_dicts,
+                data_quality=dq,
+                incident_start=start_utc,
+                incident_end=end_utc,
+            )
+            timeline["case"] = _serialize_case(inv)
+            timeline["manual_events"] = manual_dicts
+            return timeline
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to build timeline for case #{investigation_id}: {exc}"
+        ) from exc
+
+
+def add_or_update_timeline_event(
+    investigation_id: int,
+    *,
+    event_time: datetime,
+    stage: str,
+    description: str,
+    edited_by: str,
+    existing_evidence_id: int | None = None,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Add or edit a manual investigator timeline event preserving audit trail."""
+    if stage not in TIMELINE_STAGES:
+        raise InvestigationServiceError(f"Unsupported timeline stage: '{stage}'.")
+    if not description or not description.strip():
+        raise InvestigationServiceError("Timeline event description cannot be empty.")
+    if not edited_by or not edited_by.strip():
+        raise InvestigationServiceError("Auditor name (edited_by) is required.")
+
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            if repo.get_investigation(session, investigation_id) is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+
+            if existing_evidence_id is None:
+                encoded = encode_manual_event(
+                    event_time=event_time,
+                    stage=stage,
+                    description=description,
+                    edited_by=edited_by,
+                )
+                item = repo.add_investigation_evidence(
+                    session,
+                    investigation_id=investigation_id,
+                    evidence_type="timeline_event",
+                    stance="context",
+                    description=encoded,
+                    created_by=edited_by.strip(),
+                )
+            else:
+                existing_rows = repo.list_investigation_evidence(
+                    session, investigation_id
+                )
+                target = next(
+                    (e for e in existing_rows if e.id == existing_evidence_id), None
+                )
+                if target is None:
+                    raise InvestigationServiceError(
+                        f"Timeline event #{existing_evidence_id} not found on case #{investigation_id}."
+                    )
+                prev = decode_manual_event(target.description, target.created_at)
+                encoded = encode_manual_event(
+                    event_time=event_time,
+                    stage=stage,
+                    description=description,
+                    edited_by=edited_by,
+                    audit_log=prev.get("audit_log", []),
+                )
+                item = repo.update_investigation_evidence(
+                    session,
+                    existing_evidence_id,
+                    description=encoded,
+                    created_by=edited_by.strip(),
+                )
+            decoded = decode_manual_event(item.description, item.created_at)
+            return {
+                "id": item.id,
+                "investigation_id": item.investigation_id,
+                "event_time": decoded["event_time"],
+                "stage": decoded["stage"],
+                "description": decoded["description"],
+                "created_by": item.created_by,
+                "audit_log": decoded["audit_log"],
+            }
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to save timeline event: {exc}"
+        ) from exc
+
+
 def generate_case_hypotheses(
     investigation_id: int,
     *,
@@ -610,16 +810,19 @@ def generate_case_hypotheses(
 
 
 __all__ = [
+    "TIMELINE_STAGES",
     "VALID_CASE_STATUSES",
     "VALID_EVIDENCE_STANCES",
     "VALID_EVIDENCE_TYPES",
     "InvestigationServiceError",
+    "add_or_update_timeline_event",
     "attach_evidence",
     "auto_extract_window_evidence",
     "create_case",
     "delete_case",
     "generate_case_hypotheses",
     "get_case",
+    "get_case_timeline",
     "get_case_window_candidates",
     "list_case_evidence",
     "list_cases",
