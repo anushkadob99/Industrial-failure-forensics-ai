@@ -163,3 +163,16 @@ def test_event_timeline_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
     app_tl = AppTest.from_file(tl_page, default_timeout=10).run()
     assert not app_tl.exception
     assert any("Event Reconstruction Timeline" in t.value for t in app_tl.title)
+
+
+def test_auto_seed_demo_flag_and_sidebar_storage_notice(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """AUTO_SEED_DEMO=true seeds empty ephemeral DB on startup with synthetic notice."""
+    db_url = f"sqlite:///{(tmp_path / 'cloud_boot.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("AUTO_SEED_DEMO", "true")
+    app = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert not app.exception
+    assert any("SYNTHETIC DEMO DATA ACTIVE" in w.value for w in app.warning)
+    assert any("ephemeral cloud container" in c.value for c in app.sidebar.caption)

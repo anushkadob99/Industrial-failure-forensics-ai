@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from dashboard.pages.overview import render_overview_page
 from dashboard.pages.reports import render_reports_page
 from dashboard.pages.settings import render_settings_page
 from dashboard.pages.what_if import render_what_if_page
+from src import __version__
 from src.config import APP_TITLE
 from src.services import monitoring_service
 from src.services.monitoring_service import MonitoringServiceError
@@ -38,12 +40,19 @@ def main() -> None:
 
     try:
         monitoring_service.ensure_database_initialized()
+        if os.getenv("AUTO_SEED_DEMO", "").strip().lower() in {"1", "true", "yes"}:
+            overview = monitoring_service.get_fleet_overview()
+            if overview["total_machines"] == 0:
+                monitoring_service.seed_synthetic_demo_dataset()
     except MonitoringServiceError as exc:
         st.error(f"Database initialization error: {exc}")
         return
 
     st.sidebar.header(APP_TITLE)
-    st.sidebar.caption("Post-Event Failure Investigation Prototype (M0)")
+    st.sidebar.caption(f"Post-Event Failure Forensics Prototype v{__version__}")
+    st.sidebar.caption(
+        "Storage Note: Local SQLite resets on ephemeral cloud container restarts."
+    )
 
     pages = [
         st.Page(render_overview_page, title="Fleet Overview", default=True),
