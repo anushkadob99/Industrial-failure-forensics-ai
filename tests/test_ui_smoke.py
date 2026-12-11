@@ -140,3 +140,4 @@ def test_anomaly_analysis_page_smoke_renders(monkeypatch, tmp_path: Path) -> Non
     app_anom = AppTest.from_file(anom_page, default_timeout=10).run()
     assert not app_anom.exception
     assert any("Statistical Anomaly != Confirmed Fault" in i.value for i in app_anom.info)
+    assert any("0.60" in i.value for i in app_anom.info)

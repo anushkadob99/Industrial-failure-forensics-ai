@@ -21,6 +21,7 @@ from src.ml.anomaly_detector import (
     AnomalyDetectorError,
     run_chronological_isolation_forest,
 )
+from src.ml.evaluation import evaluate_fault_classification
 from src.ml.fault_classifier import (
     FaultClassifierError,
     train_time_aware_fault_classifier,
@@ -316,6 +317,22 @@ def train_fault_classifier_from_db(
             confidence_threshold=confidence_threshold,
         )
 
+        evaluation = evaluate_fault_classification(
+            output.y_true,
+            output.y_pred,
+            output.y_proba,
+            labels=output.classes,
+            confidence_threshold=confidence_threshold,
+        )
+
+        predictions_df = output.test_df[
+            ["machine_id", "timestamp", "failure_label"]
+        ].copy()
+        predictions_df = predictions_df.rename(columns={"failure_label": "actual_label"})
+        predictions_df["predicted_fault"] = output.y_pred
+        predictions_df["confidence"] = [round(float(c), 4) for c in output.confidence]
+        predictions_df["gated_prediction"] = evaluation["gated_predictions"]
+
         stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
         scope = machine_id or "fleet"
         artifact_path = save_model_artifact(
@@ -350,6 +367,15 @@ def train_fault_classifier_from_db(
                     "test_count": len(output.test_df),
                     "gap_minutes": output.gap_minutes,
                     "confidence_threshold": output.confidence_threshold,
+                    "accuracy": evaluation["accuracy"],
+                    "macro_precision": evaluation["macro_precision"],
+                    "macro_recall": evaluation["macro_recall"],
+                    "macro_f1": evaluation["macro_f1"],
+                    "always_normal_baseline": evaluation["always_normal_baseline"],
+                    "per_class_metrics": evaluation["per_class_metrics"],
+                    "confusion_matrix": evaluation["confusion_matrix"],
+                    "labels": evaluation["labels"],
+                    "uncertain_count": evaluation["uncertain_count"],
                 },
                 artifact_path=str(artifact_path),
             )
@@ -357,9 +383,17 @@ def train_fault_classifier_from_db(
         return {
             "model_run_id": run.id,
             "output": output,
+            "evaluation": evaluation,
+            "predictions_df": predictions_df,
             "artifact_path": str(artifact_path),
             "provenance": output.provenance,
             "is_synthetic_only": output.is_synthetic_only,
+            "train_start": output.train_start,
+            "train_end": output.train_end,
+            "test_start": output.test_start,
+            "test_end": output.test_end,
+            "train_count": len(output.train_df),
+            "test_count": len(output.test_df),
         }
     except AnomalyServiceError:
         raise
