@@ -104,3 +104,28 @@ def test_data_upload_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
     app_upload = AppTest.from_file(upload_page, default_timeout=10).run()
     assert not app_upload.exception
     assert any("CSV Sensor Data Upload" in t.value for t in app_upload.title)
+
+
+def test_machines_and_monitoring_pages_smoke_render(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Machine Registry and Sensor Monitoring pages render on empty and seeded DBs."""
+    db_url = f"sqlite:///{(tmp_path / 'mon_ui.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+
+    machines_page = str(BASE_DIR / "dashboard" / "pages" / "machines.py")
+    monitoring_page = str(BASE_DIR / "dashboard" / "pages" / "monitoring.py")
+
+    app_m_empty = AppTest.from_file(machines_page, default_timeout=10).run()
+    assert not app_m_empty.exception
+    app_mon_empty = AppTest.from_file(monitoring_page, default_timeout=10).run()
+    assert not app_mon_empty.exception
+
+    monitoring_service.seed_synthetic_demo_dataset(database_url=db_url)
+    app_m_seeded = AppTest.from_file(machines_page, default_timeout=10).run()
+    assert not app_m_seeded.exception
+    assert len(app_m_seeded.dataframe) == 1
+
+    app_mon_seeded = AppTest.from_file(monitoring_page, default_timeout=10).run()
+    assert not app_mon_seeded.exception
+    assert any("SYNTHETIC DEMO DATA ACTIVE" in w.value for w in app_mon_seeded.warning)
