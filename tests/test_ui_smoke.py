@@ -129,3 +129,14 @@ def test_machines_and_monitoring_pages_smoke_render(
     app_mon_seeded = AppTest.from_file(monitoring_page, default_timeout=10).run()
     assert not app_mon_seeded.exception
     assert any("SYNTHETIC DEMO DATA ACTIVE" in w.value for w in app_mon_seeded.warning)
+
+
+def test_anomaly_analysis_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
+    """Anomaly Detection page renders cleanly and distinguishes anomaly from fault."""
+    db_url = f"sqlite:///{(tmp_path / 'anom_ui.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monitoring_service.seed_synthetic_demo_dataset(database_url=db_url)
+    anom_page = str(BASE_DIR / "dashboard" / "pages" / "anomaly_analysis.py")
+    app_anom = AppTest.from_file(anom_page, default_timeout=10).run()
+    assert not app_anom.exception
+    assert any("Statistical Anomaly != Confirmed Fault" in i.value for i in app_anom.info)

@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from dashboard.pages.anomaly_analysis import render_anomaly_analysis_page
 from dashboard.pages.data_upload import render_data_upload_page
 from dashboard.pages.machines import render_machines_page
 from dashboard.pages.monitoring import render_monitoring_page
@@ -43,6 +44,7 @@ def main() -> None:
         st.Page(render_machines_page, title="Machine Registry"),
         st.Page(render_data_upload_page, title="CSV Upload & Preview"),
         st.Page(render_monitoring_page, title="Sensor Monitoring"),
+        st.Page(render_anomaly_analysis_page, title="Anomaly Detection"),
     ]
     nav = st.navigation(pages)
     nav.run()
