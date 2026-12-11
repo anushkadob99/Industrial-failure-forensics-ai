@@ -1,0 +1,96 @@
+"""Smoke and service integration tests for the Streamlit dashboard (Issue #6)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from streamlit.testing.v1 import AppTest
+
+from src.config import BASE_DIR
+from src.services import monitoring_service
+from src.services.monitoring_service import MonitoringServiceError
+
+APP_PATH = str(BASE_DIR / "dashboard" / "app.py")
+
+
+def test_compute_freshness_status_boundaries() -> None:
+    """Freshness labels distinguish NO DATA, LIVE, RECENT, and STALE."""
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+    assert monitoring_service.compute_freshness_status(None, reference_time=now) == "NO DATA"
+    assert (
+        monitoring_service.compute_freshness_status(
+            now - timedelta(minutes=5), reference_time=now
+        )
+        == "LIVE"
+    )
+    assert (
+        monitoring_service.compute_freshness_status(
+            now - timedelta(hours=3), reference_time=now
+        )
+        == "RECENT"
+    )
+    assert (
+        monitoring_service.compute_freshness_status(
+            now - timedelta(days=5), reference_time=now
+        )
+        == "STALE"
+    )
+
+
+def test_monitoring_service_empty_and_seeded_overview(temp_db_url: str) -> None:
+    """Overview service handles empty DB and seeded synthetic demo DB cleanly."""
+    empty = monitoring_service.get_fleet_overview(database_url=temp_db_url)
+    assert empty["total_machines"] == 0
+    assert empty["machines_with_readings"] == 0
+    assert empty["freshness_status"] == "NO DATA"
+    assert empty["contains_synthetic_data"] is False
+    assert empty["machine_rows"] == []
+
+    seed_res = monitoring_service.seed_synthetic_demo_dataset(database_url=temp_db_url)
+    assert seed_res["readings_inserted"] > 0
+
+    seeded = monitoring_service.get_fleet_overview(database_url=temp_db_url)
+    assert seeded["total_machines"] == 4
+    assert seeded["machines_with_readings"] == 4
+    assert seeded["contains_synthetic_data"] is True
+    assert seeded["latest_import"]["source_label"] == "synthetic_demo"
+
+    df = monitoring_service.get_recent_sensor_summary(
+        "M-101", limit=30, database_url=temp_db_url
+    )
+    assert len(df) == 30
+    assert {"timestamp", "temperature", "vibration", "voltage"}.issubset(df.columns)
+
+
+def test_streamlit_app_boots_on_empty_and_seeded_db(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Streamlit AppTest renders Fleet Overview cleanly for empty and seeded DBs."""
+    db_url = f"sqlite:///{(tmp_path / 'ui_smoke.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+
+    app_empty = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    assert not app_empty.exception
+    assert any("Fleet Overview" in t.value for t in app_empty.title)
+    assert any("No machine sensor data" in i.value for i in app_empty.info)
+
+    # Seed via service and verify dashboard renders fleet table & synthetic warning
+    monitoring_service.seed_synthetic_demo_dataset(database_url=db_url)
+    app_seeded = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    assert not app_seeded.exception
+    assert any("SYNTHETIC DEMO DATA ACTIVE" in w.value for w in app_seeded.warning)
+    assert len(app_seeded.dataframe) == 1
+    assert len(app_seeded.dataframe[0].value) == 4
+
+
+def test_monitoring_service_handles_invalid_db_url(monkeypatch) -> None:
+    """Invalid DATABASE_URL raises MonitoringServiceError and UI renders error."""
+    with pytest.raises(MonitoringServiceError):
+        monitoring_service.get_fleet_overview(database_url="invalid://db/url")
+
+    monkeypatch.setenv("DATABASE_URL", "invalid://db/url")
+    app_err = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    assert not app_err.exception
+    assert any("Database initialization error" in e.value for e in app_err.error)

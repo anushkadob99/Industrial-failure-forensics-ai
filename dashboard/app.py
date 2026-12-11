@@ -1,0 +1,46 @@
+"""Main Streamlit application entrypoint for Industrial Failure Forensics AI."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import streamlit as st
+
+# Ensure repository root is importable when launched via `streamlit run dashboard/app.py`
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from dashboard.pages.overview import render_overview_page
+from src.config import APP_TITLE
+from src.services import monitoring_service
+from src.services.monitoring_service import MonitoringServiceError
+
+
+def main() -> None:
+    """Configure Streamlit navigation and initialize application database."""
+    st.set_page_config(
+        page_title=APP_TITLE,
+        page_icon=":wrench:",
+        layout="wide",
+    )
+
+    try:
+        monitoring_service.ensure_database_initialized()
+    except MonitoringServiceError as exc:
+        st.error(f"Database initialization error: {exc}")
+        return
+
+    st.sidebar.header(APP_TITLE)
+    st.sidebar.caption("Post-Event Failure Investigation Prototype (M0)")
+
+    pages = [
+        st.Page(render_overview_page, title="Fleet Overview", default=True),
+    ]
+    nav = st.navigation(pages)
+    nav.run()
+
+
+if __name__ == "__main__":
+    main()
