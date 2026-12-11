@@ -1,0 +1,10 @@
+streamlit>=1.38,<2.0
+pandas>=2.2,<2.3
+numpy>=1.26,<2.2
+plotly>=5.22,<6.0
+scikit-learn>=1.5,<1.7
+sqlalchemy>=2.0,<2.1
+joblib>=1.4,<2.0
+reportlab>=4.2,<5.0
+pytest>=8.2,<9.0
+ruff>=0.6,<1.0
