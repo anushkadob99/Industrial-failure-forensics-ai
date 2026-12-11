@@ -176,3 +176,23 @@ def test_auto_seed_demo_flag_and_sidebar_storage_notice(
     assert not app.exception
     assert any("SYNTHETIC DEMO DATA ACTIVE" in w.value for w in app.warning)
     assert any("ephemeral cloud container" in c.value for c in app.sidebar.caption)
+
+
+def test_monitoring_page_renders_with_maintenance_markers(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Regression test: Plotly maintenance markers render without Timestamp TypeError."""
+    db_url = f"sqlite:///{(tmp_path / 'maint_marker.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monitoring_service.seed_synthetic_demo_dataset(database_url=db_url)
+    monitoring_service.add_maintenance_event(
+        machine_id="M-101",
+        event_date=datetime(2026, 12, 1, 18, 0, tzinfo=UTC),
+        action="Coolant strainer inspection",
+        downtime_minutes=20.0,
+        database_url=db_url,
+    )
+    mon_page = str(BASE_DIR / "dashboard" / "pages" / "monitoring.py")
+    app_mon = AppTest.from_file(mon_page, default_timeout=15).run()
+    assert not app_mon.exception
+    assert any("SYNTHETIC DEMO DATA ACTIVE" in w.value for w in app_mon.warning)
