@@ -20,6 +20,8 @@ from dashboard.pages.investigations import render_investigations_page
 from dashboard.pages.machines import render_machines_page
 from dashboard.pages.monitoring import render_monitoring_page
 from dashboard.pages.overview import render_overview_page
+from dashboard.pages.reports import render_reports_page
+from dashboard.pages.settings import render_settings_page
 from dashboard.pages.what_if import render_what_if_page
 from src.config import APP_TITLE
 from src.services import monitoring_service
@@ -53,6 +55,8 @@ def main() -> None:
         st.Page(render_event_timeline_page, title="Event Timeline"),
         st.Page(render_what_if_page, title="What-If Simulator"),
         st.Page(render_explainability_page, title="Explainability"),
+        st.Page(render_reports_page, title="Reports & Exports"),
+        st.Page(render_settings_page, title="Settings & Help"),
     ]
     nav = st.navigation(pages)
     nav.run()
