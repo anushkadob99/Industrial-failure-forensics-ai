@@ -9,12 +9,21 @@ from typing import Any
 import pandas as pd
 from sqlalchemy.exc import SQLAlchemyError
 
-from src.config import DEFAULT_RANDOM_SEED, SENSOR_COLUMNS
+from src.config import (
+    CLASSIFIER_UNCERTAIN_THRESHOLD,
+    DEFAULT_RANDOM_SEED,
+    SENSOR_COLUMNS,
+)
+from src.data.synthetic_generator import SYNTHETIC_SOURCE_LABEL
 from src.database import repository as repo
 from src.database.connection import get_session, init_db
 from src.ml.anomaly_detector import (
     AnomalyDetectorError,
     run_chronological_isolation_forest,
+)
+from src.ml.fault_classifier import (
+    FaultClassifierError,
+    train_time_aware_fault_classifier,
 )
 from src.ml.model_registry import save_model_artifact
 
@@ -235,3 +244,130 @@ def review_anomaly(
             }
     except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
         raise AnomalyServiceError(f"Failed to update anomaly #{anomaly_id}: {exc}") from exc
+
+
+def train_fault_classifier_from_db(
+    *,
+    machine_id: str | None = None,
+    train_ratio: float = 0.85,
+    gap_minutes: int = 0,
+    window: int = 6,
+    random_seed: int = DEFAULT_RANDOM_SEED,
+    confidence_threshold: float = CLASSIFIER_UNCERTAIN_THRESHOLD,
+    database_url: str | None = None,
+    models_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Train time-aware Random Forest classifier on provenance-known readings."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            readings = repo.list_sensor_readings(session, machine_id=machine_id)
+            imports = {imp.id: imp.source_label for imp in repo.list_data_imports(session)}
+
+        labelled_rows = [
+            r
+            for r in readings
+            if r.failure_label is not None and r.failure_label.strip() != ""
+        ]
+        if not labelled_rows:
+            raise AnomalyServiceError(
+                "No labelled readings with failure_label exist for classifier training."
+            )
+
+        sources = sorted(
+            {imports.get(r.import_id, "unknown") for r in labelled_rows}
+        )
+        if "unknown" in sources:
+            raise AnomalyServiceError(
+                "Label provenance is missing for one or more readings."
+            )
+        provenance = ", ".join(sources)
+        is_synthetic_only = sources == [SYNTHETIC_SOURCE_LABEL]
+
+        df = pd.DataFrame(
+            [
+                {
+                    "machine_id": r.machine_id,
+                    "timestamp": (
+                        r.timestamp.replace(tzinfo=UTC)
+                        if r.timestamp.tzinfo is None
+                        else r.timestamp.astimezone(UTC)
+                    ),
+                    "temperature": r.temperature,
+                    "vibration": r.vibration,
+                    "voltage": r.voltage,
+                    "current": r.current,
+                    "rpm": r.rpm,
+                    "load": r.load,
+                    "failure_label": r.failure_label,
+                }
+                for r in labelled_rows
+            ]
+        )
+
+        output = train_time_aware_fault_classifier(
+            df,
+            provenance=provenance,
+            is_synthetic_only=is_synthetic_only,
+            train_ratio=train_ratio,
+            gap_minutes=gap_minutes,
+            window=window,
+            random_seed=random_seed,
+            confidence_threshold=confidence_threshold,
+        )
+
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+        scope = machine_id or "fleet"
+        artifact_path = save_model_artifact(
+            {
+                "model": output.model,
+                "preprocessor": output.preprocessor,
+                "feature_names": output.feature_names,
+                "classes": output.classes,
+            },
+            filename=f"rf_classifier_{scope}_{stamp}.joblib",
+            models_dir=models_dir,
+        )
+
+        with get_session(database_url=database_url) as session:
+            run = repo.create_model_run(
+                session,
+                machine_id=machine_id,
+                model_name="random_forest",
+                model_version=output.model_version,
+                random_seed=output.random_seed,
+                train_start=output.train_start,
+                train_end=output.train_end,
+                feature_schema_json={
+                    "features": output.feature_names,
+                    "classes": output.classes,
+                    "window": window,
+                },
+                metrics_json={
+                    "provenance": output.provenance,
+                    "is_synthetic_only": output.is_synthetic_only,
+                    "train_count": len(output.train_df),
+                    "test_count": len(output.test_df),
+                    "gap_minutes": output.gap_minutes,
+                    "confidence_threshold": output.confidence_threshold,
+                },
+                artifact_path=str(artifact_path),
+            )
+
+        return {
+            "model_run_id": run.id,
+            "output": output,
+            "artifact_path": str(artifact_path),
+            "provenance": output.provenance,
+            "is_synthetic_only": output.is_synthetic_only,
+        }
+    except AnomalyServiceError:
+        raise
+    except (
+        FaultClassifierError,
+        SQLAlchemyError,
+        repo.RepositoryError,
+        OSError,
+        ValueError,
+    ) as exc:
+        raise AnomalyServiceError(f"Fault classifier training failed: {exc}") from exc
