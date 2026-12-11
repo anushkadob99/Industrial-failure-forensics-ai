@@ -24,6 +24,11 @@ from src.forensics.evidence import (
     extract_anomaly_evidence,
     extract_threshold_evidence,
 )
+from src.forensics.relationships import (
+    DEFAULT_MIN_SAMPLES,
+    VALID_CORRELATION_METHODS,
+    compute_sensor_relationships,
+)
 from src.forensics.root_cause import score_root_cause_hypotheses
 from src.utils.freshness import assess_data_quality
 
@@ -809,13 +814,72 @@ def generate_case_hypotheses(
         ) from exc
 
 
+def analyze_case_relationships(
+    investigation_id: int,
+    *,
+    sensor_a: str = "vibration",
+    sensor_b: str = "temperature",
+    method: str = "pearson",
+    max_lag: int = 6,
+    min_samples: int = DEFAULT_MIN_SAMPLES,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Compute exploratory sensor correlation and lag metrics for an investigation window."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            inv = repo.get_investigation(session, investigation_id)
+            if inv is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            readings = repo.list_sensor_readings(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+            )
+            readings_df = pd.DataFrame(
+                [
+                    {
+                        "timestamp": _to_utc(r.timestamp),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                    }
+                    for r in readings
+                ]
+            )
+            result = compute_sensor_relationships(
+                readings_df,
+                sensor_a=sensor_a,
+                sensor_b=sensor_b,
+                method=method,
+                max_lag=max_lag,
+                min_samples=min_samples,
+            )
+            result["case"] = _serialize_case(inv)
+            return result
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to analyze sensor relationships: {exc}"
+        ) from exc
+
+
 __all__ = [
     "TIMELINE_STAGES",
     "VALID_CASE_STATUSES",
+    "VALID_CORRELATION_METHODS",
     "VALID_EVIDENCE_STANCES",
     "VALID_EVIDENCE_TYPES",
     "InvestigationServiceError",
     "add_or_update_timeline_event",
+    "analyze_case_relationships",
     "attach_evidence",
     "auto_extract_window_evidence",
     "create_case",
