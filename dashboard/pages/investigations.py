@@ -5,12 +5,15 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 from dashboard.ui import render_app_header
+from src.config import SENSOR_COLUMNS
 from src.services import investigation_service, monitoring_service
 from src.services.investigation_service import (
     VALID_CASE_STATUSES,
+    VALID_CORRELATION_METHODS,
     VALID_EVIDENCE_STANCES,
     VALID_EVIDENCE_TYPES,
     InvestigationServiceError,
@@ -275,38 +278,63 @@ def render_investigations_page() -> None:
                     st.error(str(exc))
 
         st.divider()
-        st.subheader("Ranked Root-Cause Hypotheses (Rule Engine)")
+        st.subheader("Sensor Relationship & Lagged Cross-Correlation Analysis")
+        rc1, rc2, rc3, rc4 = st.columns(4)
+        corr_method = rc1.selectbox("Method", list(VALID_CORRELATION_METHODS))
+        sensor_a = rc2.selectbox(
+            "Lead / Source Sensor",
+            list(SENSOR_COLUMNS),
+            index=list(SENSOR_COLUMNS).index("vibration"),
+        )
+        sensor_b = rc3.selectbox(
+            "Target Sensor",
+            list(SENSOR_COLUMNS),
+            index=list(SENSOR_COLUMNS).index("temperature"),
+        )
+        max_lag = int(rc4.slider("Max Lag Steps", min_value=1, max_value=12, value=6))
         try:
-            hyp_res = investigation_service.generate_case_hypotheses(sel["id"])
-            st.info(hyp_res["disclaimer"])
-            for hyp in hyp_res["hypotheses"]:
-                header = (
-                    f"{hyp['title']} — Score: {hyp['score']}/100 | "
-                    f"{hyp['confidence_band']}"
-                )
-                with st.expander(header, expanded=hyp["score"] >= 40.0):
-                    st.caption(
-                        f"Status: `{hyp['status_label']}` | Raw: `{hyp['raw_score']}` | "
-                        f"Contradiction penalty: `-{hyp['contradiction_penalty']}` | "
-                        f"Data-quality penalty: `-{hyp['data_quality_penalty']}`"
+            rel = investigation_service.analyze_case_relationships(
+                sel["id"],
+                sensor_a=sensor_a,
+                sensor_b=sensor_b,
+                method=corr_method,
+                max_lag=max_lag,
+            )
+            st.warning(rel["causation_warning"])
+            if not rel["sufficient_data"]:
+                st.warning(rel["warning"])
+            else:
+                if rel["warning"]:
+                    st.info(rel["warning"])
+                matrix_df = rel["matrix"]
+                if not matrix_df.empty:
+                    fig_heat = px.imshow(
+                        matrix_df,
+                        text_auto=".2f",
+                        zmin=-1.0,
+                        zmax=1.0,
+                        color_continuous_scale="RdBu_r",
+                        title=f"{corr_method.title()} Correlation Matrix (n={rel['sample_count']})",
                     )
-                    if hyp["supporting_evidence"]:
-                        st.markdown("**Supporting Evidence:**")
-                        for s_item in hyp["supporting_evidence"]:
-                            st.write(f"- {s_item}")
-                    if hyp["contradicting_evidence"]:
-                        st.markdown("**Contradicting Evidence:**")
-                        for c_item in hyp["contradicting_evidence"]:
-                            st.write(f"- {c_item}")
-                    if hyp["missing_evidence"]:
-                        st.markdown("**Missing / Data-Quality Gaps:**")
-                        for m_item in hyp["missing_evidence"]:
-                            st.write(f"- {m_item}")
-                    if hyp["rule_breakdown"]:
-                        st.dataframe(
-                            pd.DataFrame(hyp["rule_breakdown"]),
-                            use_container_width=True,
-                            hide_index=True,
+                    st.plotly_chart(fig_heat, use_container_width=True)
+
+                lag_rows = rel["lag_results"]
+                if lag_rows:
+                    lag_df = pd.DataFrame(lag_rows)
+                    fig_lag = px.bar(
+                        lag_df,
+                        x="lag",
+                        y="correlation",
+                        hover_data=["sample_count", "interpretation"],
+                        title=f"Lagged Cross-Correlation: {sensor_a} vs {sensor_b}",
+                    )
+                    fig_lag.update_yaxes(range=[-1.05, 1.05])
+                    st.plotly_chart(fig_lag, use_container_width=True)
+                    if rel["peak_lag"] is not None:
+                        pk = rel["peak_lag"]
+                        st.caption(
+                            f"Peak absolute correlation: {pk['correlation']} at lag {pk['lag']} "
+                            f"({pk['interpretation']}, n={pk['sample_count']})."
                         )
         except InvestigationServiceError as exc:
             st.error(str(exc))
