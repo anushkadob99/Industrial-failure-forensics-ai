@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from dashboard.pages.data_upload import render_data_upload_page
 from dashboard.pages.overview import render_overview_page
 from src.config import APP_TITLE
 from src.services import monitoring_service
@@ -37,6 +38,7 @@ def main() -> None:
 
     pages = [
         st.Page(render_overview_page, title="Fleet Overview", default=True),
+        st.Page(render_data_upload_page, title="CSV Upload & Preview"),
     ]
     nav = st.navigation(pages)
     nav.run()
