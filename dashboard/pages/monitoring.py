@@ -146,10 +146,25 @@ def render_monitoring_page() -> None:
 
         if not maint_df.empty:
             for _, m_row in maint_df.iterrows():
-                fig.add_vline(
-                    x=m_row["event_date"],
-                    line_dash="dot",
-                    annotation_text=str(m_row["action"]),
+                ev_dt = m_row["event_date"]
+                x_iso = ev_dt.isoformat() if hasattr(ev_dt, "isoformat") else str(ev_dt)
+                fig.add_shape(
+                    type="line",
+                    x0=x_iso,
+                    x1=x_iso,
+                    y0=0,
+                    y1=1,
+                    yref="paper",
+                    line={"dash": "dot", "width": 1.5, "color": "orange"},
+                )
+                fig.add_annotation(
+                    x=x_iso,
+                    y=1.0,
+                    yref="paper",
+                    text=str(m_row["action"]),
+                    showarrow=False,
+                    yanchor="bottom",
+                    font={"size": 10, "color": "orange"},
                 )
 
         fig.update_layout(
