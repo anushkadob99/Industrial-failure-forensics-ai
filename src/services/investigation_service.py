@@ -5,10 +5,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+import pandas as pd
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.database import repository as repo
 from src.database.connection import get_session, init_db
+from src.database.models import Anomaly, SensorReading
+from src.forensics.evidence import (
+    VALID_EVIDENCE_STANCES,
+    VALID_EVIDENCE_TYPES,
+    build_manual_evidence_payload,
+    extract_anomaly_evidence,
+    extract_threshold_evidence,
+)
 
 VALID_CASE_STATUSES = ("open", "in_review", "closed")
 
@@ -218,3 +227,304 @@ def delete_case(
         raise InvestigationServiceError(
             f"Failed to delete case #{investigation_id}: {exc}"
         ) from exc
+
+
+def attach_evidence(
+    investigation_id: int,
+    *,
+    evidence_type: str,
+    description: str,
+    stance: str = "supporting",
+    reading_id: int | None = None,
+    anomaly_id: int | None = None,
+    created_by: str = "investigator",
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Validate and persist a structured evidence item linked to a case."""
+    try:
+        payload = build_manual_evidence_payload(
+            description,
+            evidence_type=evidence_type,
+            stance=stance,
+            created_by=created_by,
+            reading_id=reading_id,
+            anomaly_id=anomaly_id,
+        )
+    except ValueError as exc:
+        raise InvestigationServiceError(str(exc)) from exc
+
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            if repo.get_investigation(session, investigation_id) is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            item = repo.add_investigation_evidence(
+                session,
+                investigation_id=investigation_id,
+                **payload,
+            )
+            return {
+                "id": item.id,
+                "investigation_id": item.investigation_id,
+                "evidence_type": item.evidence_type,
+                "stance": item.stance,
+                "reading_id": item.reading_id,
+                "anomaly_id": item.anomaly_id,
+                "description": item.description,
+                "created_by": item.created_by,
+                "created_at": _to_utc(item.created_at),
+            }
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(f"Failed to attach evidence: {exc}") from exc
+
+
+def list_case_evidence(
+    investigation_id: int,
+    *,
+    database_url: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return attached evidence items with linked source timestamps."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            if repo.get_investigation(session, investigation_id) is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            rows = repo.list_investigation_evidence(session, investigation_id)
+            results: list[dict[str, Any]] = []
+            for item in rows:
+                source_ts = None
+                if item.reading_id is not None:
+                    reading = session.get(SensorReading, item.reading_id)
+                    if reading is not None:
+                        source_ts = _to_utc(reading.timestamp)
+                elif item.anomaly_id is not None:
+                    anom = session.get(Anomaly, item.anomaly_id)
+                    if anom is not None:
+                        source_ts = _to_utc(anom.timestamp)
+                results.append(
+                    {
+                        "id": item.id,
+                        "investigation_id": item.investigation_id,
+                        "evidence_type": item.evidence_type,
+                        "stance": item.stance,
+                        "reading_id": item.reading_id,
+                        "anomaly_id": item.anomaly_id,
+                        "source_timestamp": (
+                            source_ts.strftime("%Y-%m-%d %H:%M:%S UTC")
+                            if source_ts
+                            else "-"
+                        ),
+                        "description": item.description,
+                        "created_by": item.created_by,
+                        "created_at": _to_utc(item.created_at),
+                    }
+                )
+            return results
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(f"Failed to list case evidence: {exc}") from exc
+
+
+def get_case_window_candidates(
+    investigation_id: int,
+    *,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Return readings and anomalies inside the case's incident window."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            inv = repo.get_investigation(session, investigation_id)
+            if inv is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            readings = repo.list_sensor_readings(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+            )
+            anomalies = repo.list_anomalies(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+                only_flagged=True,
+            )
+            return {
+                "readings": [
+                    {
+                        "id": r.id,
+                        "timestamp": _to_utc(r.timestamp).strftime("%Y-%m-%d %H:%M UTC"),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                    }
+                    for r in readings
+                ],
+                "anomalies": [
+                    {
+                        "id": a.id,
+                        "reading_id": a.reading_id,
+                        "timestamp": _to_utc(a.timestamp).strftime("%Y-%m-%d %H:%M UTC"),
+                        "anomaly_score": round(a.anomaly_score, 4),
+                        "detector_version": a.detector_version,
+                        "review_status": a.review_status,
+                    }
+                    for a in anomalies
+                ],
+            }
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to load case window candidates: {exc}"
+        ) from exc
+
+
+def auto_extract_window_evidence(
+    investigation_id: int,
+    *,
+    created_by: str = "forensics_extractor",
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Extract and persist window anomalies and threshold exceedances without duplicating."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            inv = repo.get_investigation(session, investigation_id)
+            if inv is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            machine = repo.get_machine(session, inv.machine_id)
+            sensor_cfg = (
+                machine.sensor_config_json
+                if machine and isinstance(machine.sensor_config_json, dict)
+                else None
+            )
+            readings = repo.list_sensor_readings(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+            )
+            anomalies = repo.list_anomalies(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+                only_flagged=True,
+            )
+            existing = repo.list_investigation_evidence(session, investigation_id)
+            existing_sigs = {
+                (e.evidence_type, e.reading_id, e.anomaly_id, e.description)
+                for e in existing
+            }
+
+            readings_df = pd.DataFrame(
+                [
+                    {
+                        "reading_id": r.id,
+                        "timestamp": _to_utc(r.timestamp),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                    }
+                    for r in readings
+                ]
+            )
+            anom_dicts = [
+                {
+                    "id": a.id,
+                    "reading_id": a.reading_id,
+                    "timestamp": _to_utc(a.timestamp),
+                    "anomaly_score": a.anomaly_score,
+                    "detector_version": a.detector_version,
+                    "review_status": a.review_status,
+                }
+                for a in anomalies
+            ]
+
+            candidates = extract_anomaly_evidence(anom_dicts) + extract_threshold_evidence(
+                readings_df, sensor_config=sensor_cfg
+            )
+            added = 0
+            for cand in candidates:
+                sig = (
+                    cand["evidence_type"],
+                    cand.get("reading_id"),
+                    cand.get("anomaly_id"),
+                    cand["description"],
+                )
+                if sig in existing_sigs:
+                    continue
+                repo.add_investigation_evidence(
+                    session,
+                    investigation_id=investigation_id,
+                    evidence_type=cand["evidence_type"],
+                    description=cand["description"],
+                    stance=cand["stance"],
+                    reading_id=cand.get("reading_id"),
+                    anomaly_id=cand.get("anomaly_id"),
+                    created_by=created_by,
+                )
+                existing_sigs.add(sig)
+                added += 1
+
+            return {
+                "investigation_id": investigation_id,
+                "candidates_found": len(candidates),
+                "evidence_added": added,
+            }
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to extract window evidence: {exc}"
+        ) from exc
+
+
+def remove_evidence(
+    evidence_id: int,
+    *,
+    database_url: str | None = None,
+) -> None:
+    """Delete an attached evidence record by ID."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            repo.delete_investigation_evidence(session, evidence_id)
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to delete evidence #{evidence_id}: {exc}"
+        ) from exc
+
+
+__all__ = [
+    "VALID_CASE_STATUSES",
+    "VALID_EVIDENCE_STANCES",
+    "VALID_EVIDENCE_TYPES",
+    "InvestigationServiceError",
+    "attach_evidence",
+    "auto_extract_window_evidence",
+    "create_case",
+    "delete_case",
+    "get_case",
+    "get_case_window_candidates",
+    "list_case_evidence",
+    "list_cases",
+    "remove_evidence",
+    "update_case",
+]

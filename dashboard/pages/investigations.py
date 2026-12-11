@@ -11,6 +11,8 @@ from dashboard.ui import render_app_header
 from src.services import investigation_service, monitoring_service
 from src.services.investigation_service import (
     VALID_CASE_STATUSES,
+    VALID_EVIDENCE_STANCES,
+    VALID_EVIDENCE_TYPES,
     InvestigationServiceError,
 )
 from src.services.monitoring_service import MonitoringServiceError
@@ -145,6 +147,92 @@ def render_investigations_page() -> None:
                     st.success(
                         f"Updated Case #{updated['id']} (status: `{updated['status']}`)."
                     )
+                    st.rerun()
+                except InvestigationServiceError as exc:
+                    st.error(str(exc))
+
+        st.divider()
+        st.subheader("Evidence Attachments & Investigator Notes")
+        if st.button("Auto-Extract Window Anomalies & Threshold Exceedances"):
+            try:
+                ext = investigation_service.auto_extract_window_evidence(sel["id"])
+                st.success(
+                    f"Scanned {ext['candidates_found']} window signals; attached "
+                    f"{ext['evidence_added']} new evidence items."
+                )
+                st.rerun()
+            except InvestigationServiceError as exc:
+                st.error(str(exc))
+
+        try:
+            evidence_rows = investigation_service.list_case_evidence(sel["id"])
+            candidates = investigation_service.get_case_window_candidates(sel["id"])
+        except InvestigationServiceError as exc:
+            st.error(str(exc))
+            return
+
+        if evidence_rows:
+            ev_df = pd.DataFrame(
+                [
+                    {
+                        "id": e["id"],
+                        "type": e["evidence_type"],
+                        "stance": e["stance"],
+                        "reading_id": e["reading_id"] or "-",
+                        "anomaly_id": e["anomaly_id"] or "-",
+                        "source_ts": e["source_timestamp"],
+                        "description": e["description"],
+                        "created_by": e["created_by"],
+                    }
+                    for e in evidence_rows
+                ]
+            )
+            st.dataframe(ev_df, use_container_width=True, hide_index=True)
+        else:
+            st.caption("No evidence items attached to this case yet.")
+
+        with st.form("attach_evidence_form"):
+            a1, a2, a3 = st.columns(3)
+            ev_type = a1.selectbox("Evidence Type", list(VALID_EVIDENCE_TYPES))
+            ev_stance = a2.selectbox("Stance", list(VALID_EVIDENCE_STANCES))
+            ev_author = a3.text_input("Created By", value="investigator")
+
+            reading_opts = ["(None)"] + [
+                f"#{r['id']} | {r['timestamp']}" for r in candidates["readings"][:100]
+            ]
+            anom_opts = ["(None)"] + [
+                f"#{a['id']} | {a['timestamp']} (score={a['anomaly_score']})"
+                for a in candidates["anomalies"][:100]
+            ]
+            l1, l2 = st.columns(2)
+            sel_reading = l1.selectbox("Link Sensor Reading (optional)", reading_opts)
+            sel_anom = l2.selectbox("Link Anomaly (optional)", anom_opts)
+            ev_desc = st.text_area(
+                "Evidence Description / Note *",
+                placeholder="Describe sensor observation, anomaly link, or missing data.",
+            )
+            if st.form_submit_button("Attach Evidence"):
+                r_id = (
+                    int(sel_reading.split("|")[0].strip().lstrip("#"))
+                    if sel_reading != "(None)"
+                    else None
+                )
+                a_id = (
+                    int(sel_anom.split("|")[0].strip().lstrip("#"))
+                    if sel_anom != "(None)"
+                    else None
+                )
+                try:
+                    investigation_service.attach_evidence(
+                        sel["id"],
+                        evidence_type=ev_type,
+                        stance=ev_stance,
+                        description=ev_desc,
+                        reading_id=r_id,
+                        anomaly_id=a_id,
+                        created_by=ev_author,
+                    )
+                    st.success("Attached evidence item.")
                     st.rerun()
                 except InvestigationServiceError as exc:
                     st.error(str(exc))
