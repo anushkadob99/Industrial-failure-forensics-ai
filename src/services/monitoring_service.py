@@ -12,7 +12,8 @@ from src.config import SENSOR_COLUMNS
 from src.data.sample_data import seed_demo_data
 from src.data.synthetic_generator import SYNTHETIC_SOURCE_LABEL, default_sensor_config
 from src.database import repository as repo
-from src.database.connection import get_session, init_db
+from src.database.connection import get_engine, get_session, init_db
+from src.database.models import Base
 from src.utils.freshness import assess_data_quality, classify_freshness
 
 
@@ -446,3 +447,21 @@ def get_monitoring_payload(
         "source_labels": source_labels,
         "contains_synthetic_data": SYNTHETIC_SOURCE_LABEL in source_labels,
     }
+
+
+def reset_demo_database(
+    *, reseed: bool = True, database_url: str | None = None
+) -> dict[str, Any]:
+    """Reset all SQLite tables and optionally re-seed the synthetic demo dataset."""
+    try:
+        engine = get_engine(database_url=database_url)
+        Base.metadata.drop_all(bind=engine)
+        Base.metadata.create_all(bind=engine)
+        if reseed:
+            summary = seed_synthetic_demo_dataset(database_url=database_url)
+            summary["reset_completed"] = True
+            summary["reseeded"] = True
+            return summary
+        return {"reset_completed": True, "reseeded": False}
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise MonitoringServiceError(f"Failed to reset demo database: {exc}") from exc
