@@ -540,6 +540,28 @@ def delete_investigation_evidence(
     _commit_or_rollback(session, f"delete evidence #{evidence_id}")
 
 
+def update_investigation_evidence(
+    session: Session,
+    evidence_id: int,
+    *,
+    description: str,
+    stance: str | None = None,
+    created_by: str | None = None,
+) -> InvestigationEvidence:
+    """Update an existing investigation evidence / timeline entry."""
+    item = session.get(InvestigationEvidence, evidence_id)
+    if item is None:
+        raise RecordNotFoundError(f"Evidence #{evidence_id} not found.")
+    item.description = description
+    if stance is not None:
+        item.stance = stance
+    if created_by is not None:
+        item.created_by = created_by
+    _commit_or_rollback(session, f"update evidence #{evidence_id}")
+    session.refresh(item)
+    return item
+
+
 def create_maintenance_record(
     session: Session,
     *,

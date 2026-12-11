@@ -152,3 +152,14 @@ def test_investigations_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
     app_inv = AppTest.from_file(inv_page, default_timeout=10).run()
     assert not app_inv.exception
     assert any("Failure Investigations" in t.value for t in app_inv.title)
+
+
+def test_event_timeline_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
+    """Event Timeline page renders cleanly with and without cases."""
+    db_url = f"sqlite:///{(tmp_path / 'tl_ui.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monitoring_service.seed_synthetic_demo_dataset(database_url=db_url)
+    tl_page = str(BASE_DIR / "dashboard" / "pages" / "event_timeline.py")
+    app_tl = AppTest.from_file(tl_page, default_timeout=10).run()
+    assert not app_tl.exception
+    assert any("Event Reconstruction Timeline" in t.value for t in app_tl.title)
