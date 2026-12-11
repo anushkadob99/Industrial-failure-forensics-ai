@@ -15,6 +15,7 @@ from src.config import SENSOR_COLUMNS
 from src.data.synthetic_generator import default_sensor_config
 from src.database import repository as repo
 from src.database.connection import get_session, init_db
+from src.utils.freshness import assess_data_quality
 from src.utils.validators import CsvValidationResult, validate_sensor_dataframe
 
 
@@ -152,12 +153,19 @@ def preview_csv_import(
                 f"Unable to check file checksum history: {exc}"
             ) from exc
 
+    quality_report = (
+        assess_data_quality(validation.validated_df)
+        if validation.is_valid_schema
+        else assess_data_quality(pd.DataFrame())
+    )
+
     return {
         "filename": filename,
         "checksum": checksum,
         "source_columns": source_columns,
         "column_mapping": column_mapping or {},
         "validation": validation,
+        "quality_report": quality_report,
         "is_duplicate_file": existing_import is not None,
         "duplicate_import_id": existing_import.id if existing_import else None,
         "duplicate_rows_in_db": db_dups,
