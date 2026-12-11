@@ -94,3 +94,13 @@ def test_monitoring_service_handles_invalid_db_url(monkeypatch) -> None:
     app_err = AppTest.from_file(APP_PATH, default_timeout=10).run()
     assert not app_err.exception
     assert any("Database initialization error" in e.value for e in app_err.error)
+
+
+def test_data_upload_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
+    """CSV Upload & Preview page renders without errors."""
+    db_url = f"sqlite:///{(tmp_path / 'upload_ui.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    upload_page = str(BASE_DIR / "dashboard" / "pages" / "data_upload.py")
+    app_upload = AppTest.from_file(upload_page, default_timeout=10).run()
+    assert not app_upload.exception
+    assert any("CSV Sensor Data Upload" in t.value for t in app_upload.title)
