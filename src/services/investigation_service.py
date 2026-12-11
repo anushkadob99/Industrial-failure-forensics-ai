@@ -25,6 +25,12 @@ from src.forensics.evidence import (
     extract_anomaly_evidence,
     extract_threshold_evidence,
 )
+from src.forensics.explainability import (
+    MODEL_LIMITATIONS_NOTE,
+    compute_case_baseline_deltas,
+    compute_classifier_explainability,
+    flatten_rule_evidence_traceability,
+)
 from src.forensics.relationships import (
     DEFAULT_MIN_SAMPLES,
     VALID_CORRELATION_METHODS,
@@ -988,8 +994,176 @@ def simulate_what_if_scenario(
         ) from exc
 
 
+def get_explainability_report(
+    *,
+    investigation_id: int | None = None,
+    machine_id: str | None = None,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Build combined ML importance, baseline delta, and rule-evidence explainability payload."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            case_payload: dict[str, Any] | None = None
+            target_machine_id = machine_id
+            start_ts: datetime | None = None
+            end_ts: datetime | None = None
+
+            if investigation_id is not None:
+                inv = repo.get_investigation(session, investigation_id)
+                if inv is None:
+                    raise InvestigationServiceError(
+                        f"Investigation case #{investigation_id} not found."
+                    )
+                case_payload = _serialize_case(inv)
+                target_machine_id = inv.machine_id
+                start_ts = _to_utc(inv.incident_start)
+                end_ts = _to_utc(inv.incident_end)
+
+            if target_machine_id is None:
+                machines = repo.list_machines(session, enabled_only=False)
+                if not machines:
+                    raise InvestigationServiceError(
+                        "No registered machines available for explainability."
+                    )
+                target_machine_id = machines[0].machine_id
+
+            machine = repo.get_machine(session, target_machine_id)
+            sensor_cfg = (
+                machine.sensor_config_json
+                if machine and isinstance(machine.sensor_config_json, dict)
+                else None
+            )
+
+            all_readings = repo.list_sensor_readings(session, machine_id=target_machine_id)
+            all_df = pd.DataFrame(
+                [
+                    {
+                        "reading_id": r.id,
+                        "machine_id": r.machine_id,
+                        "timestamp": _to_utc(r.timestamp),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                        "failure_label": r.failure_label,
+                    }
+                    for r in all_readings
+                ]
+            )
+
+            if start_ts is not None and end_ts is not None and not all_df.empty:
+                case_df = all_df[
+                    (all_df["timestamp"] >= start_ts) & (all_df["timestamp"] <= end_ts)
+                ].copy()
+                baseline_df = all_df[all_df["timestamp"] < start_ts].copy()
+            else:
+                case_df = all_df.copy()
+                baseline_df = pd.DataFrame()
+
+            # Load all labelled readings if classifier was trained fleet-wide
+            eval_df = case_df
+            clf_bundle = _load_latest_model_bundle(
+                session, machine_id=target_machine_id, model_name="random_forest"
+            )
+            if clf_bundle is not None:
+                fleet_readings = repo.list_sensor_readings(session)
+                fleet_df = pd.DataFrame(
+                    [
+                        {
+                            "machine_id": r.machine_id,
+                            "timestamp": _to_utc(r.timestamp),
+                            "temperature": r.temperature,
+                            "vibration": r.vibration,
+                            "voltage": r.voltage,
+                            "current": r.current,
+                            "rpm": r.rpm,
+                            "load": r.load,
+                            "failure_label": r.failure_label,
+                        }
+                        for r in fleet_readings
+                        if r.failure_label is not None and r.failure_label.strip() != ""
+                    ]
+                )
+                if not fleet_df.empty:
+                    eval_df = fleet_df
+
+            anomalies = (
+                repo.list_anomalies(
+                    session,
+                    machine_id=target_machine_id,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    only_flagged=True,
+                )
+                if start_ts is not None and end_ts is not None
+                else repo.list_anomalies(session, machine_id=target_machine_id, only_flagged=True)
+            )
+            ev_rows = (
+                repo.list_investigation_evidence(session, investigation_id)
+                if investigation_id is not None
+                else []
+            )
+
+        clf_explain = compute_classifier_explainability(clf_bundle, eval_df)
+        baseline_deltas = compute_case_baseline_deltas(
+            case_df, baseline_df=baseline_df, sensor_config=sensor_cfg
+        )
+
+        if investigation_id is not None:
+            scored = generate_case_hypotheses(investigation_id, database_url=database_url)
+        else:
+            scored = score_root_cause_hypotheses(
+                case_df,
+                sensor_config=sensor_cfg,
+                anomalies=[
+                    {
+                        "id": a.id,
+                        "reading_id": a.reading_id,
+                        "timestamp": _to_utc(a.timestamp),
+                        "anomaly_score": a.anomaly_score,
+                        "review_status": a.review_status,
+                    }
+                    for a in anomalies
+                ],
+                data_quality=assess_data_quality(case_df),
+            )
+
+        rule_trace = flatten_rule_evidence_traceability(scored)
+        attached_evidence = [
+            {
+                "evidence_id": e.id,
+                "evidence_type": e.evidence_type,
+                "stance": e.stance,
+                "reading_id": e.reading_id,
+                "anomaly_id": e.anomaly_id,
+                "description": e.description,
+            }
+            for e in ev_rows
+        ]
+        return {
+            "machine_id": target_machine_id,
+            "case": case_payload,
+            "limitations_note": MODEL_LIMITATIONS_NOTE,
+            "classifier_explainability": clf_explain,
+            "baseline_deltas": baseline_deltas,
+            "rule_traceability": rule_trace,
+            "attached_evidence": attached_evidence,
+            "hypotheses": scored["hypotheses"],
+        }
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to build explainability report: {exc}"
+        ) from exc
+
+
 __all__ = [
     "HYPOTHETICAL_LABEL",
+    "MODEL_LIMITATIONS_NOTE",
     "TIMELINE_STAGES",
     "VALID_CASE_STATUSES",
     "VALID_CORRELATION_METHODS",
@@ -1006,6 +1180,7 @@ __all__ = [
     "get_case",
     "get_case_timeline",
     "get_case_window_candidates",
+    "get_explainability_report",
     "list_case_evidence",
     "list_cases",
     "remove_evidence",
