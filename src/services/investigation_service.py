@@ -18,6 +18,8 @@ from src.forensics.evidence import (
     extract_anomaly_evidence,
     extract_threshold_evidence,
 )
+from src.forensics.root_cause import score_root_cause_hypotheses
+from src.utils.freshness import assess_data_quality
 
 VALID_CASE_STATUSES = ("open", "in_review", "closed")
 
@@ -512,6 +514,101 @@ def remove_evidence(
         ) from exc
 
 
+def generate_case_hypotheses(
+    investigation_id: int,
+    *,
+    classifier_predictions: list[dict[str, Any]] | None = None,
+    database_url: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate deterministic root-cause hypotheses for an investigation window."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            inv = repo.get_investigation(session, investigation_id)
+            if inv is None:
+                raise InvestigationServiceError(
+                    f"Investigation case #{investigation_id} not found."
+                )
+            machine = repo.get_machine(session, inv.machine_id)
+            sensor_cfg = (
+                machine.sensor_config_json
+                if machine and isinstance(machine.sensor_config_json, dict)
+                else None
+            )
+            readings = repo.list_sensor_readings(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+            )
+            anomalies = repo.list_anomalies(
+                session,
+                machine_id=inv.machine_id,
+                start_ts=_to_utc(inv.incident_start),
+                end_ts=_to_utc(inv.incident_end),
+                only_flagged=True,
+            )
+            ev_rows = repo.list_investigation_evidence(session, investigation_id)
+
+            readings_df = pd.DataFrame(
+                [
+                    {
+                        "reading_id": r.id,
+                        "machine_id": r.machine_id,
+                        "timestamp": _to_utc(r.timestamp),
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                        "quality_flag": r.quality_flag,
+                    }
+                    for r in readings
+                ]
+            )
+            anom_dicts = [
+                {
+                    "id": a.id,
+                    "reading_id": a.reading_id,
+                    "timestamp": _to_utc(a.timestamp),
+                    "anomaly_score": a.anomaly_score,
+                    "review_status": a.review_status,
+                }
+                for a in anomalies
+            ]
+            ev_dicts = [
+                {
+                    "id": e.id,
+                    "evidence_type": e.evidence_type,
+                    "stance": e.stance,
+                    "description": e.description,
+                }
+                for e in ev_rows
+            ]
+            dq = assess_data_quality(readings_df)
+            scored = score_root_cause_hypotheses(
+                readings_df,
+                sensor_config=sensor_cfg,
+                anomalies=anom_dicts,
+                attached_evidence=ev_dicts,
+                data_quality=dq,
+                classifier_predictions=classifier_predictions,
+            )
+            return {
+                "case": _serialize_case(inv),
+                "data_quality": dq,
+                "hypotheses": scored["hypotheses"],
+                "disclaimer": scored["disclaimer"],
+            }
+    except InvestigationServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise InvestigationServiceError(
+            f"Failed to score root-cause hypotheses: {exc}"
+        ) from exc
+
+
 __all__ = [
     "VALID_CASE_STATUSES",
     "VALID_EVIDENCE_STANCES",
@@ -521,6 +618,7 @@ __all__ = [
     "auto_extract_window_evidence",
     "create_case",
     "delete_case",
+    "generate_case_hypotheses",
     "get_case",
     "get_case_window_candidates",
     "list_case_evidence",

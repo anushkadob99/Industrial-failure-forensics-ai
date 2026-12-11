@@ -152,6 +152,43 @@ def render_investigations_page() -> None:
                     st.error(str(exc))
 
         st.divider()
+        st.subheader("Ranked Root-Cause Hypotheses (Rule Engine)")
+        try:
+            hyp_res = investigation_service.generate_case_hypotheses(sel["id"])
+            st.info(hyp_res["disclaimer"])
+            for hyp in hyp_res["hypotheses"]:
+                header = (
+                    f"{hyp['title']} — Score: {hyp['score']}/100 | "
+                    f"{hyp['confidence_band']}"
+                )
+                with st.expander(header, expanded=hyp["score"] >= 40.0):
+                    st.caption(
+                        f"Status: `{hyp['status_label']}` | Raw: `{hyp['raw_score']}` | "
+                        f"Contradiction penalty: `-{hyp['contradiction_penalty']}` | "
+                        f"Data-quality penalty: `-{hyp['data_quality_penalty']}`"
+                    )
+                    if hyp["supporting_evidence"]:
+                        st.markdown("**Supporting Evidence:**")
+                        for s_item in hyp["supporting_evidence"]:
+                            st.write(f"- {s_item}")
+                    if hyp["contradicting_evidence"]:
+                        st.markdown("**Contradicting Evidence:**")
+                        for c_item in hyp["contradicting_evidence"]:
+                            st.write(f"- {c_item}")
+                    if hyp["missing_evidence"]:
+                        st.markdown("**Missing / Data-Quality Gaps:**")
+                        for m_item in hyp["missing_evidence"]:
+                            st.write(f"- {m_item}")
+                    if hyp["rule_breakdown"]:
+                        st.dataframe(
+                            pd.DataFrame(hyp["rule_breakdown"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+        except InvestigationServiceError as exc:
+            st.error(str(exc))
+
+        st.divider()
         st.subheader("Evidence Attachments & Investigator Notes")
         if st.button("Auto-Extract Window Anomalies & Threshold Exceedances"):
             try:
@@ -236,6 +273,43 @@ def render_investigations_page() -> None:
                     st.rerun()
                 except InvestigationServiceError as exc:
                     st.error(str(exc))
+
+        st.divider()
+        st.subheader("Ranked Root-Cause Hypotheses (Rule Engine)")
+        try:
+            hyp_res = investigation_service.generate_case_hypotheses(sel["id"])
+            st.info(hyp_res["disclaimer"])
+            for hyp in hyp_res["hypotheses"]:
+                header = (
+                    f"{hyp['title']} — Score: {hyp['score']}/100 | "
+                    f"{hyp['confidence_band']}"
+                )
+                with st.expander(header, expanded=hyp["score"] >= 40.0):
+                    st.caption(
+                        f"Status: `{hyp['status_label']}` | Raw: `{hyp['raw_score']}` | "
+                        f"Contradiction penalty: `-{hyp['contradiction_penalty']}` | "
+                        f"Data-quality penalty: `-{hyp['data_quality_penalty']}`"
+                    )
+                    if hyp["supporting_evidence"]:
+                        st.markdown("**Supporting Evidence:**")
+                        for s_item in hyp["supporting_evidence"]:
+                            st.write(f"- {s_item}")
+                    if hyp["contradicting_evidence"]:
+                        st.markdown("**Contradicting Evidence:**")
+                        for c_item in hyp["contradicting_evidence"]:
+                            st.write(f"- {c_item}")
+                    if hyp["missing_evidence"]:
+                        st.markdown("**Missing / Data-Quality Gaps:**")
+                        for m_item in hyp["missing_evidence"]:
+                            st.write(f"- {m_item}")
+                    if hyp["rule_breakdown"]:
+                        st.dataframe(
+                            pd.DataFrame(hyp["rule_breakdown"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+        except InvestigationServiceError as exc:
+            st.error(str(exc))
 
 
 if __name__ == "__main__":
