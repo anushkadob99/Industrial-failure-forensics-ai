@@ -141,3 +141,14 @@ def test_anomaly_analysis_page_smoke_renders(monkeypatch, tmp_path: Path) -> Non
     assert not app_anom.exception
     assert any("Statistical Anomaly != Confirmed Fault" in i.value for i in app_anom.info)
     assert any("0.60" in i.value for i in app_anom.info)
+
+
+def test_investigations_page_smoke_renders(monkeypatch, tmp_path: Path) -> None:
+    """Failure Investigations page renders cleanly on seeded DB."""
+    db_url = f"sqlite:///{(tmp_path / 'inv_ui.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monitoring_service.seed_synthetic_demo_dataset(database_url=db_url)
+    inv_page = str(BASE_DIR / "dashboard" / "pages" / "investigations.py")
+    app_inv = AppTest.from_file(inv_page, default_timeout=10).run()
+    assert not app_inv.exception
+    assert any("Failure Investigations" in t.value for t in app_inv.title)

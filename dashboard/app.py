@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from dashboard.pages.anomaly_analysis import render_anomaly_analysis_page
 from dashboard.pages.data_upload import render_data_upload_page
+from dashboard.pages.investigations import render_investigations_page
 from dashboard.pages.machines import render_machines_page
 from dashboard.pages.monitoring import render_monitoring_page
 from dashboard.pages.overview import render_overview_page
@@ -45,6 +46,7 @@ def main() -> None:
         st.Page(render_data_upload_page, title="CSV Upload & Preview"),
         st.Page(render_monitoring_page, title="Sensor Monitoring"),
         st.Page(render_anomaly_analysis_page, title="Anomaly Detection"),
+        st.Page(render_investigations_page, title="Investigations"),
     ]
     nav = st.navigation(pages)
     nav.run()
