@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
-from dashboard.ui import render_app_header
+from dashboard.ui import render_app_header, render_freshness_badge
 from src.config import REQUIRED_CSV_COLUMNS, SENSOR_COLUMNS
-from src.services import csv_import_service
+from src.services import csv_import_service, monitoring_service
 from src.services.csv_import_service import CsvImportServiceError
+from src.services.monitoring_service import MonitoringServiceError
 
 
 def render_data_upload_page() -> None:
@@ -95,6 +97,14 @@ def render_data_upload_page() -> None:
         st.subheader("Validation Preview (First 50 Rows)")
         st.dataframe(preview["preview_df"], use_container_width=True, hide_index=True)
 
+        q_rep = preview["quality_report"]
+        with st.expander("Upload Data Quality & Freshness Preview", expanded=False):
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric("Freshness", render_freshness_badge(q_rep["freshness_status"]))
+            q2.metric("Missingness %", f"{q_rep['missingness_pct']:.1f}%")
+            q3.metric("Time Gaps", q_rep["time_gap_count"])
+            q4.metric("Flatlines", q_rep["flatline_count"])
+
         if preview["row_issues"]:
             with st.expander(
                 f"Row-Level Flags & Rejections ({len(preview['row_issues'])})",
@@ -138,6 +148,45 @@ def render_data_upload_page() -> None:
         else:
             st.caption("No CSV or synthetic imports recorded yet.")
     except CsvImportServiceError as exc:
+        st.error(str(exc))
+
+    st.divider()
+    st.subheader("Stored Machine Data Quality & Sensor Coverage")
+    try:
+        overview = monitoring_service.get_fleet_overview()
+        machines = [r["machine_id"] for r in overview["machine_rows"]]
+        if not machines:
+            st.caption("Register or seed a machine to inspect stored data quality.")
+            return
+        selected = st.selectbox("Inspect Machine Quality", machines, key="dq_machine")
+        dq = monitoring_service.get_machine_data_quality(selected)
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Freshness", render_freshness_badge(dq["freshness_status"]))
+        m2.metric("Missingness %", f"{dq['missingness_pct']:.1f}%")
+        m3.metric("Time Gaps", dq["time_gap_count"])
+        m4.metric("Out-of-Order", dq["out_of_order_count"])
+        m5.metric("Flatlines", dq["flatline_count"])
+
+        if dq["coverage_by_sensor"]:
+            cov_df = pd.DataFrame(dq["coverage_by_sensor"])
+            fig = px.bar(
+                cov_df,
+                x="sensor",
+                y="coverage_pct",
+                title=f"{selected} — Sensor Coverage (%)",
+                labels={"sensor": "Sensor Channel", "coverage_pct": "Coverage (%)"},
+                range_y=[0, 105],
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        if dq["time_gaps"]:
+            with st.expander(f"Detected Time Gaps ({dq['time_gap_count']})"):
+                st.dataframe(pd.DataFrame(dq["time_gaps"]), use_container_width=True)
+        if dq["flatline_intervals"]:
+            with st.expander(f"Detected Sensor Flatlines ({dq['flatline_count']})"):
+                st.dataframe(
+                    pd.DataFrame(dq["flatline_intervals"]), use_container_width=True
+                )
+    except MonitoringServiceError as exc:
         st.error(str(exc))
 
 

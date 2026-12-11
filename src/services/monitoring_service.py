@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
 from sqlalchemy.exc import SQLAlchemyError
 
-from src.config import LIVE_MAX_AGE_MINUTES, RECENT_MAX_AGE_HOURS
 from src.data.sample_data import seed_demo_data
 from src.data.synthetic_generator import SYNTHETIC_SOURCE_LABEL
 from src.database import repository as repo
 from src.database.connection import get_session, init_db
+from src.utils.freshness import assess_data_quality, classify_freshness
 
 
 class MonitoringServiceError(Exception):
@@ -45,23 +45,7 @@ def compute_freshness_status(
     reference_time: datetime | None = None,
 ) -> str:
     """Classify dataset freshness as LIVE, RECENT, STALE, or NO DATA."""
-    if latest_ts is None:
-        return "NO DATA"
-    now = reference_time or datetime.now(UTC)
-    ts_utc = (
-        latest_ts.replace(tzinfo=UTC)
-        if latest_ts.tzinfo is None
-        else latest_ts.astimezone(UTC)
-    )
-    age = now - ts_utc
-    if age < timedelta(0):
-        # Future-dated timestamps relative to clock are treated as STALE/unverified
-        return "STALE"
-    if age <= timedelta(minutes=LIVE_MAX_AGE_MINUTES):
-        return "LIVE"
-    if age <= timedelta(hours=RECENT_MAX_AGE_HOURS):
-        return "RECENT"
-    return "STALE"
+    return classify_freshness(latest_ts, reference_time=reference_time)
 
 
 def get_fleet_overview(database_url: str | None = None) -> dict[str, Any]:
@@ -171,3 +155,18 @@ def get_recent_sensor_summary(
             for r in recent
         ]
     )
+
+
+def get_machine_data_quality(
+    machine_id: str,
+    *,
+    database_url: str | None = None,
+    reference_time: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute stored sensor data quality and freshness metrics for a machine."""
+    df = get_recent_sensor_summary(
+        machine_id, limit=0, database_url=database_url
+    )
+    report = assess_data_quality(df, reference_time=reference_time)
+    report["machine_id"] = machine_id
+    return report
