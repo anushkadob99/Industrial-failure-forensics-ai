@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -266,6 +266,26 @@ def get_latest_reading_timestamp(
     if machine_id is not None:
         stmt = stmt.where(SensorReading.machine_id == machine_id)
     return session.scalar(stmt)
+
+
+def find_existing_reading_keys(
+    session: Session,
+    machine_ids: Sequence[str],
+) -> set[tuple[str, str, datetime]]:
+    """Return existing (machine_id, device_channel, timestamp_utc) keys."""
+    if not machine_ids:
+        return set()
+    stmt = select(
+        SensorReading.machine_id,
+        SensorReading.device_channel,
+        SensorReading.timestamp,
+    ).where(SensorReading.machine_id.in_(list(set(machine_ids))))
+    rows = session.execute(stmt).all()
+    keys: set[tuple[str, str, datetime]] = set()
+    for m_id, ch, ts in rows:
+        ts_utc = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+        keys.add((m_id, ch, ts_utc))
+    return keys
 
 
 # ---------------------------------------------------------------------------
