@@ -226,3 +226,27 @@ def test_incompatible_non_nullable_missing_column_raises_explicit_error(
             init_db(database_url=db_url)
     finally:
         dispose_cached_engine(db_url)
+
+
+def test_stale_module_hot_reload_fallback_recovers_cleanly(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """App startup falls back safely if cached monitoring_service predates ensure_database_ready."""
+    from streamlit.testing.v1 import AppTest
+
+    from src.config import BASE_DIR
+
+    db_url = f"sqlite:///{(tmp_path / 'hot_reload.db').as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("AUTO_SEED_DEMO", "true")
+    monkeypatch.delattr(monitoring_service, "ensure_database_ready", raising=False)
+
+    try:
+        app = AppTest.from_file(
+            str(BASE_DIR / "dashboard" / "app.py"), default_timeout=15
+        ).run()
+        assert not app.exception
+        assert any("Fleet Overview" in t.value for t in app.title)
+        assert monitoring_service.get_fleet_overview(database_url=db_url)["total_machines"] == 4
+    finally:
+        dispose_cached_engine(db_url)
