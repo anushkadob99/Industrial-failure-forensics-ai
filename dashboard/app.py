@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 
 import streamlit as st
@@ -29,6 +30,8 @@ from src.config import APP_TITLE
 from src.services import monitoring_service
 from src.services.monitoring_service import MonitoringServiceError
 
+_STARTUP_LOCK = threading.RLock()
+
 
 def main() -> None:
     """Configure Streamlit navigation and initialize application database."""
@@ -40,7 +43,14 @@ def main() -> None:
 
     try:
         auto_seed = os.getenv("AUTO_SEED_DEMO", "").strip().lower() in {"1", "true", "yes"}
-        monitoring_service.ensure_database_ready(auto_seed=auto_seed)
+        with _STARTUP_LOCK:
+            ready_fn = getattr(monitoring_service, "ensure_database_ready", None)
+            if ready_fn is not None:
+                ready_fn(auto_seed=auto_seed)
+            else:
+                monitoring_service.ensure_database_initialized()
+                if auto_seed and monitoring_service.get_fleet_overview()["total_machines"] == 0:
+                    monitoring_service.seed_synthetic_demo_dataset()
     except MonitoringServiceError as exc:
         st.error(f"Database initialization error: {exc}")
         return

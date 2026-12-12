@@ -3,6 +3,7 @@
 from src.services.monitoring_service import (
     compute_freshness_status,
     ensure_database_initialized,
+    ensure_database_ready,
     get_fleet_overview,
     get_recent_sensor_summary,
     seed_synthetic_demo_dataset,
@@ -11,6 +12,7 @@ from src.services.monitoring_service import (
 __all__ = [
     "compute_freshness_status",
     "ensure_database_initialized",
+    "ensure_database_ready",
     "get_fleet_overview",
     "get_recent_sensor_summary",
     "seed_synthetic_demo_dataset",
