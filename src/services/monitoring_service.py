@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -16,6 +17,8 @@ from src.database.connection import get_engine, get_session, init_db
 from src.database.models import Base
 from src.utils.freshness import assess_data_quality, classify_freshness
 
+_SEED_LOCK = threading.RLock()
+
 
 class MonitoringServiceError(Exception):
     """Raised when monitoring data cannot be initialized or queried."""
@@ -25,7 +28,22 @@ def ensure_database_initialized(database_url: str | None = None) -> None:
     """Initialize SQLite tables safely on app startup."""
     try:
         init_db(database_url=database_url)
-    except (SQLAlchemyError, OSError, ValueError) as exc:
+    except (SQLAlchemyError, RuntimeError, OSError, ValueError) as exc:
+        raise MonitoringServiceError(f"Database initialization failed: {exc}") from exc
+
+
+def ensure_database_ready(
+    *, auto_seed: bool = False, database_url: str | None = None
+) -> None:
+    """Initialize schema and optionally seed synthetic demo data atomically."""
+    ensure_database_initialized(database_url=database_url)
+    if not auto_seed:
+        return
+    try:
+        with _SEED_LOCK, get_session(database_url=database_url) as session:
+            if not repo.list_machines(session):
+                seed_demo_data(session)
+    except (SQLAlchemyError, repo.RepositoryError, RuntimeError, OSError, ValueError) as exc:
         raise MonitoringServiceError(f"Database initialization failed: {exc}") from exc
 
 
@@ -34,10 +52,11 @@ def seed_synthetic_demo_dataset(
 ) -> dict[str, Any]:
     """Seed labeled synthetic demo machines and readings idempotently."""
     try:
-        init_db(database_url=database_url)
-        with get_session(database_url=database_url) as session:
-            return seed_demo_data(session)
-    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        with _SEED_LOCK:
+            init_db(database_url=database_url)
+            with get_session(database_url=database_url) as session:
+                return seed_demo_data(session)
+    except (SQLAlchemyError, repo.RepositoryError, RuntimeError, OSError, ValueError) as exc:
         raise MonitoringServiceError(f"Failed to seed demo data: {exc}") from exc
 
 
@@ -454,14 +473,15 @@ def reset_demo_database(
 ) -> dict[str, Any]:
     """Reset all SQLite tables and optionally re-seed the synthetic demo dataset."""
     try:
-        engine = get_engine(database_url=database_url)
-        Base.metadata.drop_all(bind=engine)
-        Base.metadata.create_all(bind=engine)
-        if reseed:
-            summary = seed_synthetic_demo_dataset(database_url=database_url)
-            summary["reset_completed"] = True
-            summary["reseeded"] = True
-            return summary
-        return {"reset_completed": True, "reseeded": False}
-    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        with _SEED_LOCK:
+            engine = get_engine(database_url=database_url)
+            Base.metadata.drop_all(bind=engine)
+            init_db(engine=engine)
+            if reseed:
+                summary = seed_synthetic_demo_dataset(database_url=database_url)
+                summary["reset_completed"] = True
+                summary["reseeded"] = True
+                return summary
+            return {"reset_completed": True, "reseeded": False}
+    except (SQLAlchemyError, repo.RepositoryError, RuntimeError, OSError, ValueError) as exc:
         raise MonitoringServiceError(f"Failed to reset demo database: {exc}") from exc
