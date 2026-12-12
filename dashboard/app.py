@@ -39,11 +39,8 @@ def main() -> None:
     )
 
     try:
-        monitoring_service.ensure_database_initialized()
-        if os.getenv("AUTO_SEED_DEMO", "").strip().lower() in {"1", "true", "yes"}:
-            overview = monitoring_service.get_fleet_overview()
-            if overview["total_machines"] == 0:
-                monitoring_service.seed_synthetic_demo_dataset()
+        auto_seed = os.getenv("AUTO_SEED_DEMO", "").strip().lower() in {"1", "true", "yes"}
+        monitoring_service.ensure_database_ready(auto_seed=auto_seed)
     except MonitoringServiceError as exc:
         st.error(f"Database initialization error: {exc}")
         return

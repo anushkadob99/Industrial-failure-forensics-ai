@@ -1,6 +1,11 @@
 """Database package for SQLAlchemy ORM models, connections, and CRUD."""
 
-from src.database.connection import get_engine, get_session, init_db
+from src.database.connection import (
+    dispose_cached_engine,
+    get_engine,
+    get_session,
+    init_db,
+)
 from src.database.models import (
     Anomaly,
     Base,
@@ -25,6 +30,7 @@ __all__ = [
     "MaintenanceRecord",
     "ModelRun",
     "SensorReading",
+    "dispose_cached_engine",
     "get_engine",
     "get_session",
     "init_db",
