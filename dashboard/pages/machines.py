@@ -1,4 +1,4 @@
-"""Module B: Machine Registry CRUD & Illustrative Threshold Configuration."""
+"""Module B: Machine Registry CRUD & Interactive Machine Health Details Page."""
 
 from __future__ import annotations
 
@@ -6,26 +6,255 @@ from datetime import date
 from typing import Any
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
-from dashboard.ui import render_app_header
+from dashboard.ui import (
+    INDUSTRIAL_CHART_COLORS,
+    apply_industrial_chart_style,
+    render_app_header,
+    render_empty_state,
+    render_error_state,
+    render_freshness_badge,
+    render_kpi_card,
+    render_section_heading,
+    render_status_badges_bar,
+    render_synthetic_data_banner,
+)
 from src.config import ILLUSTRATIVE_SENSOR_RANGES, SENSOR_COLUMNS
 from src.data.synthetic_generator import default_sensor_config
 from src.services import monitoring_service
 from src.services.monitoring_service import MonitoringServiceError
 
 
+def build_machine_history_chart(
+    readings_df: pd.DataFrame,
+    *,
+    machine_id: str,
+    sensors: list[str],
+) -> go.Figure:
+    """Create a multi-trace normalized or raw trend figure for Machine Health Details."""
+    fig = go.Figure()
+    for idx, sensor in enumerate(sensors):
+        if sensor not in readings_df.columns or readings_df[sensor].isna().all():
+            continue
+        spec = ILLUSTRATIVE_SENSOR_RANGES[sensor]
+        fig.add_trace(
+            go.Scatter(
+                x=readings_df["timestamp"],
+                y=readings_df[sensor],
+                mode="lines",
+                name=f"{sensor} ({spec.unit})",
+                line={"color": INDUSTRIAL_CHART_COLORS[idx % len(INDUSTRIAL_CHART_COLORS)], "width": 2},
+            )
+        )
+    apply_industrial_chart_style(
+        fig,
+        title=f"{machine_id} — Historical Sensor Trends",
+        height=330,
+        xaxis_title="Timestamp (UTC)",
+        yaxis_title="Measured Value",
+    )
+    return fig
+
+
+def _render_machine_health_details_tab(machines: list[dict[str, Any]]) -> None:
+    """Render Machine Health Details: status, latest sensor cards, trends, and history."""
+    if not machines:
+        render_empty_state(
+            "No machines registered yet.",
+            suggestion="Register a machine on the Register New Machine tab or load synthetic demo data on Fleet Overview.",
+        )
+        return
+
+    machine_ids = [m["machine_id"] for m in machines]
+    default_idx = 0
+    saved_machine = st.session_state.get("selected_machine")
+    if saved_machine in machine_ids:
+        default_idx = machine_ids.index(saved_machine)
+
+    selected_id = st.selectbox(
+        "Inspect Machine Health",
+        machine_ids,
+        index=default_idx,
+        key="machine_health_selector",
+    )
+    st.session_state["selected_machine"] = selected_id
+
+    try:
+        detail = monitoring_service.get_machine_health_detail(selected_id)
+    except MonitoringServiceError as exc:
+        render_error_state(str(exc))
+        return
+
+    mach = detail["machine"]
+    health = detail["health"]
+    quality = detail["quality_report"]
+
+    render_status_badges_bar(
+        health_status=health["health_status"],
+        freshness_status=detail["freshness_status"],
+        contains_synthetic=detail["contains_synthetic_data"],
+    )
+    render_synthetic_data_banner(detail["contains_synthetic_data"])
+
+    if health["health_status"] == "Critical":
+        st.error(f"**Health Reason ({mach['machine_id']}):** {health['reason']}")
+    elif health["health_status"] == "Warning":
+        st.warning(f"**Health Reason ({mach['machine_id']}):** {health['reason']}")
+    else:
+        st.info(f"**Health Reason ({mach['machine_id']}):** {health['reason']}")
+
+    id1, id2, id3, id4 = st.columns(4)
+    with id1:
+        render_kpi_card("Machine Health", health["health_status"], tone=health["health_status"])
+    with id2:
+        render_kpi_card(
+            "Machine Type",
+            mach["machine_type"],
+            delta=f"Location: {mach['location'] or '-'}",
+            tone="neutral",
+        )
+    with id3:
+        latest_ts = detail["latest_timestamp"]
+        render_kpi_card(
+            "Latest Reading",
+            latest_ts.strftime("%Y-%m-%d %H:%M UTC") if latest_ts else "None",
+            delta=render_freshness_badge(detail["freshness_status"]),
+            tone=detail["freshness_status"].lower(),
+        )
+    with id4:
+        render_kpi_card(
+            "Stored Readings",
+            detail["reading_count"],
+            delta=f"Missingness: {quality['missingness_pct']:.1f}% | Gaps: {quality['time_gap_count']}",
+            tone="warning" if quality["time_gap_count"] > 0 else "neutral",
+        )
+
+    render_section_heading(
+        "Latest Sensor Readings & Illustrative Thresholds",
+        "Displays latest timestamp values alongside machine-specific warn_low / warn_high limits",
+    )
+    if detail["reading_count"] == 0:
+        render_empty_state(
+            f"No sensor readings available yet for `{selected_id}`.",
+            suggestion="Upload CSV sensor data or seed demo data to populate live channel cards.",
+        )
+    else:
+        ch_cols = st.columns(3)
+        for idx, ch in enumerate(detail["channel_statuses"]):
+            val_display = f"{ch['value']} {ch['unit']}" if ch["value"] is not None else "Missing"
+            low_txt = "-" if ch["warn_low"] is None else f"{ch['warn_low']:g}"
+            high_txt = "-" if ch["warn_high"] is None else f"{ch['warn_high']:g}"
+            bounds_txt = f"Bounds: [{low_txt}, {high_txt}] {ch['unit']}"
+            if ch["status"] == "warning":
+                tone = "warning"
+                bounds_txt = f"BREACH ({ch['breach_bound']}) | {bounds_txt}"
+            elif ch["status"] == "normal":
+                tone = "healthy"
+            else:
+                tone = "neutral"
+            with ch_cols[idx % 3]:
+                render_kpi_card(
+                    ch["sensor"].title(),
+                    val_display,
+                    delta=bounds_txt,
+                    tone=tone,
+                )
+
+        readings_df = detail["readings_df"]
+        available = [
+            s for s in SENSOR_COLUMNS if s in readings_df.columns and readings_df[s].notna().any()
+        ]
+        if available:
+            render_section_heading(
+                "Historical Sensor Trends",
+                "Select one or more populated channels for this machine",
+            )
+            chosen_sensors = st.multiselect(
+                "Trend Channels",
+                options=available,
+                default=available[:2],
+                key=f"health_trend_{selected_id}",
+            )
+            if chosen_sensors:
+                fig_hist = build_machine_history_chart(
+                    readings_df, machine_id=selected_id, sensors=chosen_sensors
+                )
+                st.plotly_chart(fig_hist, use_container_width=True)
+            else:
+                render_empty_state("Select at least one sensor channel above to plot historical trends.")
+
+    render_section_heading(
+        "Machine History — Anomalies, Investigations & Maintenance",
+        "Persisted model flags remain statistical predictions until reviewed",
+    )
+    h1, h2 = st.columns(2)
+    with h1:
+        st.markdown("**Recent Flagged Anomalies**")
+        if detail["anomalies"]:
+            anom_tbl = pd.DataFrame(
+                [
+                    {
+                        "id": a["id"],
+                        "timestamp": a["timestamp"].strftime("%Y-%m-%d %H:%M UTC"),
+                        "score": a["anomaly_score"],
+                        "status": a["review_status"],
+                    }
+                    for a in detail["anomalies"][:10]
+                ]
+            )
+            st.table(anom_tbl)
+        else:
+            render_empty_state("No flagged anomalies recorded for this machine.")
+
+    with h2:
+        st.markdown("**Investigation History**")
+        if detail["investigations"]:
+            inv_tbl = pd.DataFrame(
+                [
+                    {
+                        "id": inv["id"],
+                        "title": inv["title"],
+                        "status": inv["status"],
+                        "start": inv["incident_start"].strftime("%Y-%m-%d %H:%M UTC"),
+                    }
+                    for inv in detail["investigations"]
+                ]
+            )
+            st.table(inv_tbl)
+        else:
+            render_empty_state("No investigation cases linked to this machine yet.")
+
+    st.markdown("**Maintenance History**")
+    if detail["maintenance_records"]:
+        maint_tbl = pd.DataFrame(
+            [
+                {
+                    "event_date": m["event_date"].strftime("%Y-%m-%d %H:%M UTC"),
+                    "action": m["action"],
+                    "downtime_min": m["downtime_minutes"],
+                    "notes": m["notes"] or "-",
+                }
+                for m in detail["maintenance_records"][:10]
+            ]
+        )
+        st.table(maint_tbl)
+    else:
+        render_empty_state("No maintenance events recorded for this machine yet.")
+
+
 def render_machines_page() -> None:
-    """Render Machine Registry listing, creation, editing, and archiving."""
+    """Render Machine Registry listing, Machine Health Details, creation, and archiving."""
     render_app_header(
         "Machine Registry",
-        "Register machines, configure units, and set illustrative sensor thresholds",
+        "Inspect machine health details, register assets, and configure illustrative sensor thresholds",
     )
 
     try:
         machines = monitoring_service.list_registered_machines(enabled_only=False)
     except MonitoringServiceError as exc:
-        st.error(str(exc))
+        render_error_state(str(exc))
         return
 
     st.subheader("Registered Machines")
@@ -48,7 +277,12 @@ def render_machines_page() -> None:
         st.info("No machines registered yet. Add a machine below or load demo data.")
 
     st.divider()
-    tab_create, tab_edit = st.tabs(["Register New Machine", "Edit / Archive Machine"])
+    tab_health, tab_create, tab_edit = st.tabs(
+        ["Machine Health Details", "Register New Machine", "Edit / Archive Machine"]
+    )
+
+    with tab_health:
+        _render_machine_health_details_tab(machines)
 
     with tab_create, st.form("register_machine_form"):
         c1, c2 = st.columns(2)
@@ -90,7 +324,7 @@ def render_machines_page() -> None:
                 st.success(f"Registered `{created['machine_id']}` ({created['name']}).")
                 st.rerun()
             except MonitoringServiceError as exc:
-                st.error(str(exc))
+                render_error_state(str(exc))
 
     with tab_edit:
         if not machines:
@@ -139,7 +373,7 @@ def render_machines_page() -> None:
                     st.success(f"Updated `{updated['machine_id']}` ({status_lbl}).")
                     st.rerun()
                 except MonitoringServiceError as exc:
-                    st.error(str(exc))
+                    render_error_state(str(exc))
 
 
 if __name__ == "__main__":
