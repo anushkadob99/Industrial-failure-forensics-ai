@@ -124,20 +124,41 @@ def list_cases(
     *,
     machine_id: str | None = None,
     status: str | None = None,
+    search_query: str | None = None,
     database_url: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List investigation cases filtered optionally by machine and status."""
+    """List investigation cases filtered optionally by machine, status, and search query."""
     if status is not None and status not in VALID_CASE_STATUSES:
         raise InvestigationServiceError(
             f"Invalid filter status '{status}'."
         )
+    query_norm = search_query.strip().lower() if search_query and search_query.strip() else None
     try:
         init_db(database_url=database_url)
         with get_session(database_url=database_url) as session:
             rows = repo.list_investigations(
                 session, machine_id=machine_id, status=status
             )
-            return [_serialize_case(r) for r in rows]
+            serialized = [_serialize_case(r) for r in rows]
+            if query_norm is None:
+                return serialized
+            filtered: list[dict[str, Any]] = []
+            for case in serialized:
+                haystack = " ".join(
+                    [
+                        str(case["id"]),
+                        f"#{case['id']}",
+                        case["machine_id"],
+                        case["title"],
+                        case["status"],
+                        case["observed_symptoms"],
+                        case["notes"],
+                        case["reviewed_by"],
+                    ]
+                ).lower()
+                if query_norm in haystack:
+                    filtered.append(case)
+            return filtered
     except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
         raise InvestigationServiceError(f"Failed to list cases: {exc}") from exc
 

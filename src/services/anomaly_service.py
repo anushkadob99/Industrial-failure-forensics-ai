@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.config import (
@@ -17,6 +20,7 @@ from src.config import (
 from src.data.synthetic_generator import SYNTHETIC_SOURCE_LABEL
 from src.database import repository as repo
 from src.database.connection import get_session, init_db
+from src.database.models import SensorReading
 from src.ml.anomaly_detector import (
     AnomalyDetectorError,
     run_chronological_isolation_forest,
@@ -27,10 +31,151 @@ from src.ml.fault_classifier import (
     train_time_aware_fault_classifier,
 )
 from src.ml.model_registry import save_model_artifact
+from src.services.monitoring_service import evaluate_reading_thresholds
 
 
 class AnomalyServiceError(Exception):
     """Raised when anomaly detection or review persistence fails."""
+
+
+VALID_REVIEW_STATUSES = ("unreviewed", "confirmed", "false_positive")
+
+
+def _to_utc(dt: datetime | None) -> datetime | None:
+    """Normalize optional datetime to timezone-aware UTC."""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def classify_anomaly_severity(
+    anomaly_score: float | None,
+    *,
+    threshold_used: float | None = 0.0,
+    exceedance_count: int = 0,
+) -> str:
+    """Deterministically tier Isolation Forest anomaly severity without inventing probability.
+
+    More negative Isolation Forest decision scores indicate stronger isolation relative
+    to baseline history; scores are combined strictly with explicit threshold exceedances.
+    """
+    thr = 0.0 if threshold_used is None or not math.isfinite(threshold_used) else float(threshold_used)
+    if anomaly_score is None or not math.isfinite(anomaly_score):
+        distance = 0.0
+    else:
+        distance = max(0.0, thr - float(anomaly_score))
+
+    if distance >= 0.12 or (distance >= 0.05 and exceedance_count >= 2) or exceedance_count >= 3:
+        return "high"
+    if distance >= 0.05 or exceedance_count >= 1:
+        return "moderate"
+    return "low"
+
+
+def _compute_baseline_sensor_stats(
+    readings: list[SensorReading],
+) -> dict[str, dict[str, float]]:
+    """Compute finite sample mean and std per sensor from machine sensor readings."""
+    stats: dict[str, dict[str, float]] = {}
+    for sensor in SENSOR_COLUMNS:
+        vals = [
+            float(getattr(r, sensor))
+            for r in readings
+            if getattr(r, sensor) is not None and math.isfinite(float(getattr(r, sensor)))
+        ]
+        if len(vals) >= 2:
+            arr = np.asarray(vals, dtype=float)
+            stats[sensor] = {
+                "mean": float(np.mean(arr)),
+                "std": float(np.std(arr, ddof=0)),
+            }
+    return stats
+
+
+def explain_flagged_anomaly(
+    *,
+    anomaly_score: float | None,
+    threshold_used: float | None = 0.0,
+    reading_values: dict[str, Any] | None = None,
+    sensor_config: dict[str, Any] | None = None,
+    baseline_stats: dict[str, dict[str, float]] | None = None,
+    reviewer_notes: str | None = None,
+) -> dict[str, Any]:
+    """Build deterministic severity tier and grounded sensor deviation explanation."""
+    _, exceeded = evaluate_reading_thresholds(reading_values, sensor_config)
+    severity = classify_anomaly_severity(
+        anomaly_score,
+        threshold_used=threshold_used,
+        exceedance_count=len(exceeded),
+    )
+
+    baseline_deviations: list[dict[str, Any]] = []
+    if isinstance(reading_values, dict) and baseline_stats:
+        for sensor in SENSOR_COLUMNS:
+            raw = reading_values.get(sensor)
+            if raw is None or (isinstance(raw, float) and not math.isfinite(raw)):
+                continue
+            stat = baseline_stats.get(sensor)
+            if not stat or stat["std"] <= 1e-9:
+                continue
+            val = float(raw)
+            z_score = (val - stat["mean"]) / stat["std"]
+            if abs(z_score) >= 1.5:
+                baseline_deviations.append(
+                    {
+                        "sensor": sensor,
+                        "value": round(val, 3),
+                        "baseline_mean": round(stat["mean"], 3),
+                        "z_score": round(z_score, 2),
+                    }
+                )
+    baseline_deviations.sort(key=lambda item: abs(item["z_score"]), reverse=True)
+
+    contributing_sensors: list[str] = []
+    for item in exceeded:
+        if item["sensor"] not in contributing_sensors:
+            contributing_sensors.append(item["sensor"])
+    for item in baseline_deviations:
+        if item["sensor"] not in contributing_sensors:
+            contributing_sensors.append(item["sensor"])
+
+    parts: list[str] = []
+    if exceeded:
+        exceed_text = ", ".join(
+            f"{e['sensor']}={e['value']} {e['unit']} ({e['bound']} {e['limit']})"
+            for e in exceeded
+        )
+        parts.append(f"Threshold exceedance: {exceed_text}")
+    if baseline_deviations:
+        top_devs = baseline_deviations[:3]
+        dev_text = ", ".join(
+            f"{d['sensor']} {d['z_score']:+.2f}σ vs baseline mean ({d['baseline_mean']})"
+            for d in top_devs
+        )
+        parts.append(f"Baseline shift: {dev_text}")
+
+    score_text = f"{anomaly_score:.4f}" if anomaly_score is not None and math.isfinite(anomaly_score) else "N/A"
+    thr_text = f"{threshold_used:.4f}" if threshold_used is not None and math.isfinite(threshold_used) else "0.0000"
+    if not parts:
+        if reading_values is None:
+            parts.append(
+                f"Linked reading unavailable; flagged by Isolation Forest score {score_text} (< {thr_text})."
+            )
+        else:
+            parts.append(
+                f"Multi-sensor statistical outlier (score {score_text} < {thr_text}); "
+                "individual sensors remained within illustrative thresholds."
+            )
+    if reviewer_notes and reviewer_notes.strip():
+        parts.append(f"Notes: {reviewer_notes.strip()}")
+
+    return {
+        "severity": severity,
+        "contributing_sensors": contributing_sensors,
+        "threshold_exceedances": exceeded,
+        "baseline_deviations": baseline_deviations,
+        "explanation": " | ".join(parts),
+    }
 
 
 def detect_machine_anomalies(
@@ -214,6 +359,165 @@ def list_machine_anomalies(
             ]
     except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
         raise AnomalyServiceError(f"Failed to load anomalies: {exc}") from exc
+
+
+def list_filtered_anomalies(
+    *,
+    machine_id: str | None = None,
+    sensor: str | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+    review_status: str | None = None,
+    only_flagged: bool = True,
+    database_url: str | None = None,
+) -> list[dict[str, Any]]:
+    """Query persisted anomalies with machine, sensor, date, and review filters."""
+    clean_machine = machine_id.strip() if machine_id and machine_id.strip() else None
+    clean_sensor = sensor.strip() if sensor and sensor.strip() else None
+    clean_status = review_status.strip() if review_status and review_status.strip() else None
+
+    if clean_sensor is not None and clean_sensor not in SENSOR_COLUMNS:
+        raise AnomalyServiceError(
+            f"Invalid sensor filter '{clean_sensor}'. Expected one of: {', '.join(SENSOR_COLUMNS)}."
+        )
+    if clean_status is not None and clean_status not in VALID_REVIEW_STATUSES:
+        raise AnomalyServiceError(
+            f"Invalid review_status '{clean_status}'. Must be one of: {', '.join(VALID_REVIEW_STATUSES)}."
+        )
+    start_utc = _to_utc(start_ts)
+    end_utc = _to_utc(end_ts)
+    if start_utc is not None and end_utc is not None and end_utc < start_utc:
+        raise AnomalyServiceError("end_ts must be on or after start_ts.")
+
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            anomalies = repo.list_anomalies(
+                session,
+                machine_id=clean_machine,
+                start_ts=start_utc,
+                end_ts=end_utc,
+                review_status=clean_status,
+                only_flagged=only_flagged,
+            )
+            if not anomalies:
+                return []
+
+            involved_machines = sorted({a.machine_id for a in anomalies})
+            machine_cfg_map: dict[str, dict[str, Any] | None] = {}
+            baseline_map: dict[str, dict[str, dict[str, float]]] = {}
+            reading_map: dict[int, dict[str, Any]] = {}
+
+            for m_id in involved_machines:
+                mach = repo.get_machine(session, m_id)
+                machine_cfg_map[m_id] = mach.sensor_config_json if mach else None
+                m_readings = session.scalars(
+                    select(SensorReading).where(SensorReading.machine_id == m_id)
+                ).all()
+                baseline_map[m_id] = _compute_baseline_sensor_stats(list(m_readings))
+                for r in m_readings:
+                    reading_map[r.id] = {
+                        "temperature": r.temperature,
+                        "vibration": r.vibration,
+                        "voltage": r.voltage,
+                        "current": r.current,
+                        "rpm": r.rpm,
+                        "load": r.load,
+                    }
+
+            status_labels = {
+                "confirmed": "Confirmed Failure",
+                "false_positive": "False Positive",
+                "unreviewed": "Unreviewed Statistical Prediction",
+            }
+            results: list[dict[str, Any]] = []
+            for a in anomalies:
+                ts_utc = _to_utc(a.timestamp)
+                score_val = (
+                    round(float(a.anomaly_score), 4)
+                    if a.anomaly_score is not None and math.isfinite(float(a.anomaly_score))
+                    else None
+                )
+                reading_vals = reading_map.get(a.reading_id)
+                explained = explain_flagged_anomaly(
+                    anomaly_score=a.anomaly_score,
+                    threshold_used=a.threshold_used,
+                    reading_values=reading_vals,
+                    sensor_config=machine_cfg_map.get(a.machine_id),
+                    baseline_stats=baseline_map.get(a.machine_id),
+                    reviewer_notes=a.reviewer_notes,
+                )
+                if clean_sensor is not None:
+                    notes_lower = (a.reviewer_notes or "").lower()
+                    if (
+                        clean_sensor not in explained["contributing_sensors"]
+                        and clean_sensor not in notes_lower
+                    ):
+                        continue
+
+                results.append(
+                    {
+                        "id": a.id,
+                        "machine_id": a.machine_id,
+                        "reading_id": a.reading_id,
+                        "model_run_id": a.model_run_id,
+                        "timestamp": ts_utc,
+                        "timestamp_str": (
+                            ts_utc.strftime("%Y-%m-%d %H:%M:%S UTC") if ts_utc else "-"
+                        ),
+                        "anomaly_score": score_val,
+                        "threshold_used": a.threshold_used,
+                        "severity": explained["severity"],
+                        "detector_version": a.detector_version,
+                        "review_status": a.review_status,
+                        "is_confirmed_failure": a.review_status == "confirmed",
+                        "prediction_status": status_labels.get(
+                            a.review_status, "Unreviewed Statistical Prediction"
+                        ),
+                        "contributing_sensors": explained["contributing_sensors"],
+                        "threshold_exceedances": explained["threshold_exceedances"],
+                        "explanation": explained["explanation"],
+                        "reviewer_notes": a.reviewer_notes or "",
+                    }
+                )
+            return results
+    except AnomalyServiceError:
+        raise
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise AnomalyServiceError(f"Failed to filter anomalies: {exc}") from exc
+
+
+def get_latest_model_run(
+    *,
+    model_name: str | None = None,
+    machine_id: str | None = None,
+    database_url: str | None = None,
+) -> dict[str, Any] | None:
+    """Return metadata and persisted metrics for the newest matching ModelRun."""
+    try:
+        init_db(database_url=database_url)
+        with get_session(database_url=database_url) as session:
+            runs = repo.list_model_runs(
+                session, machine_id=machine_id, model_name=model_name
+            )
+            if not runs:
+                return None
+            latest = runs[0]
+            return {
+                "id": latest.id,
+                "machine_id": latest.machine_id,
+                "model_name": latest.model_name,
+                "model_version": latest.model_version,
+                "random_seed": latest.random_seed,
+                "train_start": _to_utc(latest.train_start),
+                "train_end": _to_utc(latest.train_end),
+                "feature_schema": latest.feature_schema_json or {},
+                "metrics": latest.metrics_json or {},
+                "artifact_path": latest.artifact_path or "",
+                "created_at": _to_utc(latest.created_at),
+            }
+    except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
+        raise AnomalyServiceError(f"Failed to load latest model run: {exc}") from exc
 
 
 def review_anomaly(
