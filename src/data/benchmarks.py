@@ -13,8 +13,11 @@ import pandas as pd
 from src.config import BASE_DIR
 
 AI4I_DATASET_PATH: Path = BASE_DIR / "data" / "benchmarks" / "ai4i2020.csv"
-AI4I_EXPECTED_SHA256: str = (
+AI4I_RAW_UCI_CRLF_SHA256: str = (
     "dc6630cd9b1f0f853922fad78a1b6436570d3f1ec863f1dd5c4340ac56bc8a8e"
+)
+AI4I_EXPECTED_SHA256: str = (
+    "59db4f1d9c34c58136d89e5a006ec190dcea19e9dbea74f6b3b0c6f22a44d183"
 )
 AI4I_SOURCE_LABEL: str = "public_benchmark_ai4i"
 AI4I_MACHINE_ID: str = "AI4I-BENCHMARK"
@@ -75,12 +78,10 @@ class BenchmarkDatasetError(ValueError):
 
 
 def compute_file_sha256(file_path: Path) -> str:
-    """Compute hex SHA-256 digest of a file."""
-    digest = hashlib.sha256()
-    with file_path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """Compute canonical LF-normalized SHA-256 digest so line-ending checkouts match across OS."""
+    raw = file_path.read_bytes()
+    canonical = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def verify_ai4i_dataset_file(
