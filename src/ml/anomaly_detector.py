@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -11,6 +12,7 @@ import pandas as pd
 from sklearn.ensemble import IsolationForest
 
 from src.config import DEFAULT_RANDOM_SEED, ILLUSTRATIVE_SENSOR_RANGES, SENSOR_COLUMNS
+from src.ml.evaluation import evaluate_unsupervised_anomaly_detection
 from src.ml.preprocessing import (
     BaselinePreprocessor,
     PreprocessingError,
@@ -51,6 +53,8 @@ def evaluate_engineering_thresholds(
     sensor_config: dict[str, Any] | None = None,
 ) -> pd.Series:
     """Return human-readable illustrative threshold exceedance reasons per row."""
+    if not any(sensor in df.columns for sensor in SENSOR_COLUMNS):
+        return pd.Series([""] * len(df), index=df.index)
     reasons: list[str] = []
     cfg = sensor_config or {}
 
@@ -84,6 +88,7 @@ def run_chronological_isolation_forest(
     min_baseline_rows: int = 15,
     score_threshold: float = 0.0,
     sensor_config: dict[str, Any] | None = None,
+    sensor_cols: Sequence[str] = SENSOR_COLUMNS,
 ) -> AnomalyDetectionOutput:
     """Fit IsolationForest strictly on earlier baseline rows and score later rows."""
     if not 0.005 <= contamination <= 0.5:
@@ -112,17 +117,19 @@ def run_chronological_isolation_forest(
             "Evaluation timestamps must be strictly later than baseline timestamps."
         )
 
+    active_cols = tuple(
+        c for c in sensor_cols if c in baseline_df.columns and baseline_df[c].notna().any()
+    )
+    if not active_cols:
+        raise AnomalyDetectorError("No valid numeric feature columns available in baseline.")
+
     # Build past-only features independently so future eval rows never touch baseline
     try:
         base_features, feature_names = build_past_only_features(
-            baseline_df, window=window
+            baseline_df, sensor_cols=active_cols, window=window
         )
         eval_features, _ = build_past_only_features(
-            eval_df,
-            sensor_cols=tuple(
-                c for c in SENSOR_COLUMNS if c in baseline_df.columns and baseline_df[c].notna().any()
-            ),
-            window=window,
+            eval_df, sensor_cols=active_cols, window=window
         )
     except PreprocessingError as exc:
         raise AnomalyDetectorError(str(exc)) from exc
@@ -166,3 +173,46 @@ def run_chronological_isolation_forest(
         score_threshold=score_threshold,
         random_seed=random_seed,
     )
+
+
+def evaluate_anomaly_detection_against_labels(
+    scored_df: pd.DataFrame,
+    *,
+    label_col: str = "failure_label",
+    normal_label: str = "normal",
+) -> dict[str, Any]:
+    """Post-hoc evaluation of Isolation Forest flags against held-out labels (never used in fit)."""
+    if scored_df.empty or label_col not in scored_df.columns:
+        return {
+            "available": False,
+            "evaluated_labelled_rows": 0,
+            "reason": f"No '{label_col}' column available for post-hoc anomaly evaluation.",
+        }
+
+    labelled = scored_df[
+        scored_df[label_col].notna()
+        & (scored_df[label_col].astype(str).str.strip() != "")
+    ].copy()
+    if labelled.empty:
+        return {
+            "available": False,
+            "evaluated_labelled_rows": 0,
+            "reason": "No non-empty ground-truth labels present in the evaluation window.",
+        }
+
+    y_true_fault = [
+        str(val).strip() != normal_label for val in labelled[label_col].tolist()
+    ]
+    y_pred_anom = [bool(v) for v in labelled["is_anomaly"].tolist()]
+    scores = labelled["anomaly_score"].astype(float).tolist()
+    metrics = evaluate_unsupervised_anomaly_detection(
+        y_true_fault,
+        y_pred_anom,
+        scores=scores,
+    )
+    return {
+        "available": True,
+        "evaluated_labelled_rows": len(labelled),
+        "normal_label": normal_label,
+        **metrics,
+    }
