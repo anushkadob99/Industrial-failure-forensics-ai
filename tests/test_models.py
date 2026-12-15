@@ -17,6 +17,7 @@ from src.database.models import (
     Investigation,
     InvestigationEvidence,
     Machine,
+    MaintenanceRecommendation,
     MaintenanceRecord,
     ModelRun,
     SensorReading,
@@ -30,6 +31,7 @@ EXPECTED_TABLES = {
     "investigations",
     "investigation_evidence",
     "maintenance_records",
+    "maintenance_recommendations",
     "model_runs",
     "generated_reports",
 }
@@ -38,10 +40,11 @@ EXPECTED_TABLES = {
 def test_init_db_creates_exact_nine_tables_and_is_repeatable(
     db_engine: Engine,
 ) -> None:
-    """All 9 required tables exist and repeated init_db() calls succeed."""
+    """All expected ORM tables exist and repeated init_db() calls succeed."""
     init_db(engine=db_engine)
     table_names = set(inspect(db_engine).get_table_names())
     assert table_names == EXPECTED_TABLES
+    assert MaintenanceRecommendation.__tablename__ in table_names
 
 
 def test_sqlite_foreign_keys_pragma_enabled(db_session: Session) -> None:

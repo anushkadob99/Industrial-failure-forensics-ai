@@ -17,6 +17,7 @@ from src.database.models import (
     Investigation,
     InvestigationEvidence,
     Machine,
+    MaintenanceRecommendation,
     MaintenanceRecord,
     ModelRun,
     SensorReading,
@@ -634,3 +635,132 @@ def list_generated_reports(
     if investigation_id is not None:
         stmt = stmt.where(GeneratedReport.investigation_id == investigation_id)
     return list(session.scalars(stmt).all())
+
+
+# ---------------------------------------------------------------------------
+# Maintenance Recommendations
+# ---------------------------------------------------------------------------
+def create_recommendation(
+    session: Session,
+    *,
+    machine_id: str,
+    rule_code: str,
+    detected_symptom: str,
+    priority: str,
+    evidence_strength: str,
+    evidence_score: float,
+    possible_causes: list[str],
+    inspection_steps: list[str],
+    suggested_action: str,
+    supporting_evidence: list[str],
+    safety_notice: str,
+    investigation_id: int | None = None,
+    anomaly_id: int | None = None,
+    confirmation_status: str = "pending_review",
+) -> MaintenanceRecommendation:
+    """Persist a corrective action recommendation record."""
+    rec = MaintenanceRecommendation(
+        machine_id=machine_id,
+        investigation_id=investigation_id,
+        anomaly_id=anomaly_id,
+        rule_code=rule_code,
+        detected_symptom=detected_symptom,
+        priority=priority,
+        evidence_strength=evidence_strength,
+        evidence_score=evidence_score,
+        possible_causes_json=possible_causes,
+        inspection_steps_json=inspection_steps,
+        suggested_action=suggested_action,
+        supporting_evidence_json=supporting_evidence,
+        safety_notice=safety_notice,
+        confirmation_status=confirmation_status,
+    )
+    session.add(rec)
+    _commit_or_rollback(session, f"create recommendation '{rule_code}' for '{machine_id}'")
+    session.refresh(rec)
+    return rec
+
+
+def get_recommendation(
+    session: Session, recommendation_id: int
+) -> MaintenanceRecommendation | None:
+    """Retrieve a maintenance recommendation by primary key."""
+    return session.get(MaintenanceRecommendation, recommendation_id)
+
+
+def find_pending_recommendation(
+    session: Session,
+    *,
+    machine_id: str,
+    rule_code: str,
+) -> MaintenanceRecommendation | None:
+    """Find an open/pending_review recommendation matching machine_id and rule_code."""
+    stmt = (
+        select(MaintenanceRecommendation)
+        .where(
+            MaintenanceRecommendation.machine_id == machine_id,
+            MaintenanceRecommendation.rule_code == rule_code,
+            MaintenanceRecommendation.confirmation_status == "pending_review",
+        )
+        .order_by(MaintenanceRecommendation.id.desc())
+    )
+    return session.scalar(stmt)
+
+
+def list_recommendations(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    priority: str | None = None,
+    confirmation_status: str | None = None,
+) -> list[MaintenanceRecommendation]:
+    """List persisted recommendations newest first with optional filters."""
+    stmt = select(MaintenanceRecommendation).order_by(
+        MaintenanceRecommendation.updated_at.desc(),
+        MaintenanceRecommendation.id.desc(),
+    )
+    if machine_id is not None:
+        stmt = stmt.where(MaintenanceRecommendation.machine_id == machine_id)
+    if priority is not None:
+        stmt = stmt.where(MaintenanceRecommendation.priority == priority)
+    if confirmation_status is not None:
+        stmt = stmt.where(
+            MaintenanceRecommendation.confirmation_status == confirmation_status
+        )
+    return list(session.scalars(stmt).all())
+
+
+def update_recommendation(
+    session: Session,
+    recommendation_id: int,
+    **fields: Any,
+) -> MaintenanceRecommendation:
+    """Update confirmation or telemetry evidence fields on a recommendation."""
+    rec = get_recommendation(session, recommendation_id)
+    if rec is None:
+        raise RecordNotFoundError(f"Recommendation #{recommendation_id} not found.")
+    allowed = {
+        "detected_symptom",
+        "priority",
+        "evidence_strength",
+        "evidence_score",
+        "possible_causes_json",
+        "inspection_steps_json",
+        "suggested_action",
+        "supporting_evidence_json",
+        "safety_notice",
+        "investigation_id",
+        "anomaly_id",
+        "confirmation_status",
+        "technician_name",
+        "technician_notes",
+        "confirmed_at",
+    }
+    for key, value in fields.items():
+        if key not in allowed:
+            raise ValueError(f"Unsupported recommendation field: '{key}'")
+        setattr(rec, key, value)
+    rec.updated_at = utc_now()
+    _commit_or_rollback(session, f"update recommendation #{recommendation_id}")
+    session.refresh(rec)
+    return rec
