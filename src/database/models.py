@@ -59,6 +59,9 @@ class Machine(Base):
         back_populates="machine"
     )
     model_runs: Mapped[list[ModelRun]] = relationship(back_populates="machine")
+    recommendations: Mapped[list[MaintenanceRecommendation]] = relationship(
+        back_populates="machine"
+    )
 
 
 class DataImport(Base):
@@ -314,3 +317,56 @@ class GeneratedReport(Base):
     )
 
     investigation: Mapped[Investigation] = relationship(back_populates="reports")
+
+
+class MaintenanceRecommendation(Base):
+    """Rule-based advisory corrective action recommendation with technician verification."""
+
+    __tablename__ = "maintenance_recommendations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    machine_id: Mapped[str] = mapped_column(
+        ForeignKey("machines.machine_id", onupdate="CASCADE", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    investigation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("investigations.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    anomaly_id: Mapped[int | None] = mapped_column(
+        ForeignKey("anomalies.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    rule_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    detected_symptom: Mapped[str] = mapped_column(String(200), nullable=False)
+    priority: Mapped[str] = mapped_column(String(24), default="Medium", nullable=False)
+    evidence_strength: Mapped[str] = mapped_column(
+        String(32), default="Moderate", nullable=False
+    )
+    evidence_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    possible_causes_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    inspection_steps_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    suggested_action: Mapped[str] = mapped_column(Text, nullable=False)
+    supporting_evidence_json: Mapped[list[str] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    safety_notice: Mapped[str] = mapped_column(Text, nullable=False)
+    confirmation_status: Mapped[str] = mapped_column(
+        String(32), default="pending_review", index=True, nullable=False
+    )
+    technician_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    technician_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    machine: Mapped[Machine] = relationship(back_populates="recommendations")

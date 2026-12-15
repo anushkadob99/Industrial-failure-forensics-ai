@@ -23,6 +23,7 @@ from dashboard.pages.machines import render_machines_page
 from dashboard.pages.model_evaluation import render_model_evaluation_page
 from dashboard.pages.monitoring import render_monitoring_page
 from dashboard.pages.overview import render_overview_page
+from dashboard.pages.recommendations import render_recommendations_page
 from dashboard.pages.reports import render_reports_page
 from dashboard.pages.settings import render_settings_page
 from dashboard.pages.what_if import render_what_if_page
@@ -72,6 +73,7 @@ def main() -> None:
         st.Page(render_event_timeline_page, title="Event Timeline"),
         st.Page(render_what_if_page, title="What-If Simulator"),
         st.Page(render_explainability_page, title="Explainability"),
+        st.Page(render_recommendations_page, title="Maintenance Recommendations"),
         st.Page(render_model_evaluation_page, title="Model Evaluation"),
         st.Page(render_reports_page, title="Reports & Exports"),
         st.Page(render_settings_page, title="Settings & Help"),
