@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -158,3 +159,152 @@ class BaselinePreprocessor:
             "scaler_mean": [round(float(x), 4) for x in self.scaler.mean_],
             "scaler_scale": [round(float(x), 4) for x in self.scaler.scale_],
         }
+
+
+def inspect_dataset_preprocessing(
+    df: pd.DataFrame,
+    *,
+    feature_cols: Sequence[str] | None = None,
+    subset_key_cols: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Audit missingness, duplicates, and constant columns without mutating input."""
+    if df.empty:
+        raise PreprocessingError("Cannot inspect preprocessing on an empty DataFrame.")
+
+    cols_to_check = (
+        [c for c in feature_cols if c in df.columns]
+        if feature_cols is not None
+        else list(df.columns)
+    )
+    missing_by_col = {col: int(df[col].isna().sum()) for col in cols_to_check}
+    total_missing = int(sum(missing_by_col.values()))
+
+    key_cols = (
+        [c for c in subset_key_cols if c in df.columns]
+        if subset_key_cols is not None
+        else None
+    )
+    duplicate_count = (
+        int(df.duplicated(subset=key_cols).sum())
+        if key_cols
+        else int(df.duplicated().sum())
+    )
+
+    constant_cols: list[str] = []
+    for col in cols_to_check:
+        non_null = df[col].dropna()
+        if len(non_null) == 0 or non_null.nunique() <= 1:
+            constant_cols.append(col)
+
+    return {
+        "total_rows": len(df),
+        "feature_columns_checked": cols_to_check,
+        "missing_values_by_column": missing_by_col,
+        "total_missing_cells": total_missing,
+        "duplicate_rows": duplicate_count,
+        "constant_columns": constant_cols,
+    }
+
+
+def deduplicate_rows(
+    df: pd.DataFrame,
+    *,
+    subset_cols: Sequence[str] | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Deterministically drop duplicate rows while keeping first occurrence."""
+    if df.empty:
+        return df.copy(), 0
+    valid_subset = (
+        [c for c in subset_cols if c in df.columns]
+        if subset_cols is not None
+        else None
+    )
+    deduped = df.drop_duplicates(
+        subset=valid_subset if valid_subset else None,
+        keep="first",
+    ).reset_index(drop=True)
+    removed = int(len(df) - len(deduped))
+    return deduped, removed
+
+
+def select_informative_features(
+    train_df: pd.DataFrame,
+    candidate_cols: Sequence[str],
+    *,
+    min_std: float = 1e-9,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Select informative numeric features strictly from training rows (leakage-free)."""
+    if train_df.empty:
+        raise PreprocessingError("Cannot select features on empty training DataFrame.")
+
+    selected: list[str] = []
+    dropped: list[dict[str, str]] = []
+    for col in candidate_cols:
+        if col not in train_df.columns:
+            dropped.append({"feature": col, "reason": "column missing from dataset"})
+            continue
+        series = pd.to_numeric(train_df[col], errors="coerce").dropna()
+        if series.empty:
+            dropped.append({"feature": col, "reason": "all values missing/non-numeric in train"})
+            continue
+        std_val = float(series.std(ddof=0))
+        if std_val <= min_std:
+            dropped.append(
+                {"feature": col, "reason": f"near-constant in train (std={std_val:.3e})"}
+            )
+            continue
+        selected.append(col)
+
+    if not selected:
+        raise PreprocessingError("Feature selection left zero informative numeric columns.")
+    return selected, dropped
+
+
+def analyze_training_outliers(
+    train_df: pd.DataFrame,
+    feature_cols: Sequence[str],
+    *,
+    iqr_multiplier: float = 1.5,
+) -> dict[str, Any]:
+    """Compute Tukey IQR outlier counts strictly on training rows (never test rows)."""
+    if train_df.empty:
+        raise PreprocessingError("Cannot analyze outliers on empty training DataFrame.")
+    if iqr_multiplier <= 0:
+        raise PreprocessingError("iqr_multiplier must be positive.")
+
+    per_feature: list[dict[str, Any]] = []
+    total_flagged_cells = 0
+    for col in feature_cols:
+        if col not in train_df.columns:
+            continue
+        series = pd.to_numeric(train_df[col], errors="coerce").dropna().astype(float)
+        if series.empty:
+            continue
+        q1 = float(series.quantile(0.25))
+        q3 = float(series.quantile(0.75))
+        iqr = q3 - q1
+        lower = q1 - iqr_multiplier * iqr
+        upper = q3 + iqr_multiplier * iqr
+        outliers = int(((series < lower) | (series > upper)).sum()) if iqr > 0 else 0
+        total_flagged_cells += outliers
+        per_feature.append(
+            {
+                "feature": col,
+                "train_non_null": len(series),
+                "q1": round(q1, 4),
+                "q3": round(q3, 4),
+                "iqr": round(iqr, 4),
+                "lower_fence": round(lower, 4),
+                "upper_fence": round(upper, 4),
+                "outlier_count": outliers,
+                "outlier_pct": round(100.0 * outliers / len(series), 2),
+            }
+        )
+
+    return {
+        "method": "tukey_iqr_train_only",
+        "iqr_multiplier": float(iqr_multiplier),
+        "train_row_count": len(train_df),
+        "total_outlier_cells": total_flagged_cells,
+        "per_feature": per_feature,
+    }

@@ -135,6 +135,22 @@ STATUS_STYLE_MAP: dict[str, dict[str, str]] = {
         "border": "#FCD34D",
         "accent": "#B45309",
     },
+    "public benchmark": {
+        "label": "PUBLIC BENCHMARK (CC BY 4.0)",
+        "tone": "info",
+        "fg": "#1E40AF",
+        "bg": "#DBEAFE",
+        "border": "#93C5FD",
+        "accent": "#1D4ED8",
+    },
+    "uploaded csv": {
+        "label": "UPLOADED CSV",
+        "tone": "healthy",
+        "fg": "#166534",
+        "bg": "#DCFCE7",
+        "border": "#86EFAC",
+        "accent": "#15803D",
+    },
     "no data": {
         "label": "No Data",
         "tone": "neutral",
