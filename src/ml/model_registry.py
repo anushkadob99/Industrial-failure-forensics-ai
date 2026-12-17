@@ -17,9 +17,19 @@ def save_model_artifact(
     models_dir: Path | None = None,
 ) -> Path:
     """Serialize a trained model/pipeline bundle cleanly under models_dir."""
+    if not filename or not filename.strip():
+        raise ValueError("Model artifact filename must not be empty.")
+    if "/" in filename or "\\" in filename or filename in {".", ".."} or Path(filename).name != filename:
+        raise ValueError(
+            f"Invalid model artifact filename '{filename}': path separators or traversal are not allowed."
+        )
     target_dir = (models_dir or MODELS_DIR).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
-    target_path = target_dir / filename
+    target_path = (target_dir / filename).resolve()
+    if target_path.parent != target_dir:
+        raise ValueError(
+            f"Invalid model artifact filename '{filename}': resolves outside target directory."
+        )
     joblib.dump(artifact, target_path)
     return target_path
 
