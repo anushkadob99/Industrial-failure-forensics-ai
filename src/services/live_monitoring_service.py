@@ -155,7 +155,7 @@ def ingest_live_reading(
                 )
 
                 existing_keys = repo.find_existing_reading_keys(session, [machine_id])
-                if (machine_id, device_channel, ts_utc) in existing_keys:
+                while (machine_id, device_channel, ts_utc) in existing_keys:
                     ts_utc = ts_utc + timedelta(milliseconds=1)
 
                 created_rows = repo.bulk_create_sensor_readings(

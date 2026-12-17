@@ -257,22 +257,23 @@ def create_user_account(
                 password_hash=pw_hash,
                 active=True,
             )
-            record_audit_event(
-                actor=str(actor.get("username") or "system"),
-                role=str(actor.get("role") or "admin"),
-                action="user_created",
-                entity_type="app_user",
-                entity_id=created.username,
-                metadata={"assigned_role": created.role},
-                database_url=database_url,
-            )
-            return {
+            result_payload = {
                 "id": created.id,
                 "username": created.username,
                 "display_name": created.display_name,
                 "role": created.role,
                 "active": created.active,
             }
+        record_audit_event(
+            actor=str(actor.get("username") or "system"),
+            role=str(actor.get("role") or "admin"),
+            action="user_created",
+            entity_type="app_user",
+            entity_id=result_payload["username"],
+            metadata={"assigned_role": result_payload["role"]},
+            database_url=database_url,
+        )
+        return result_payload
     except (SQLAlchemyError, repo.RepositoryError, OSError, ValueError) as exc:
         raise AuthServiceError(f"Failed to create user '{clean_user}': {exc}") from exc
 
