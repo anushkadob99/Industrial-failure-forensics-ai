@@ -188,6 +188,7 @@ def test_all_streamlit_pages_e2e_regression_sweep(
         BASE_DIR / "dashboard" / "pages" / "machines.py",
         BASE_DIR / "dashboard" / "pages" / "data_upload.py",
         BASE_DIR / "dashboard" / "pages" / "monitoring.py",
+        BASE_DIR / "dashboard" / "pages" / "live_monitoring.py",
         BASE_DIR / "dashboard" / "pages" / "anomaly_analysis.py",
         BASE_DIR / "dashboard" / "pages" / "investigations.py",
         BASE_DIR / "dashboard" / "pages" / "event_timeline.py",
