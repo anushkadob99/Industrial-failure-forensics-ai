@@ -19,6 +19,7 @@ from dashboard.pages.data_upload import render_data_upload_page
 from dashboard.pages.event_timeline import render_event_timeline_page
 from dashboard.pages.explainability import render_explainability_page
 from dashboard.pages.investigations import render_investigations_page
+from dashboard.pages.live_monitoring import render_live_monitoring_page
 from dashboard.pages.machines import render_machines_page
 from dashboard.pages.model_evaluation import render_model_evaluation_page
 from dashboard.pages.monitoring import render_monitoring_page
@@ -68,6 +69,7 @@ def main() -> None:
         st.Page(render_machines_page, title="Machine Registry"),
         st.Page(render_data_upload_page, title="CSV Upload & Preview"),
         st.Page(render_monitoring_page, title="Sensor Monitoring"),
+        st.Page(render_live_monitoring_page, title="Live Monitoring"),
         st.Page(render_anomaly_analysis_page, title="Anomaly Detection"),
         st.Page(render_investigations_page, title="Investigations"),
         st.Page(render_event_timeline_page, title="Event Timeline"),
