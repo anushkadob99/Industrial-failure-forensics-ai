@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
-from dashboard.ui import render_app_header
+from dashboard.ui import render_app_header, render_empty_state, render_error_state
 from src import __version__ as APP_VERSION
 from src.config import (
     CLASSIFIER_UNCERTAIN_THRESHOLD,
@@ -13,7 +14,14 @@ from src.config import (
     RECENT_MAX_AGE_HOURS,
     SENSOR_COLUMNS,
 )
-from src.services import monitoring_service
+from src.services import audit_service, auth_service, monitoring_service
+from src.services.audit_service import AuditServiceError
+from src.services.auth_service import (
+    VALID_ROLES,
+    AuthorizationError,
+    AuthServiceError,
+    default_viewer_session,
+)
 from src.services.monitoring_service import MonitoringServiceError
 
 
@@ -113,6 +121,57 @@ def render_settings_page() -> None:
   - Local SQLite storage on ephemeral cloud hosts resets across container restarts unless backed by an external database adapter.
         """
     )
+
+    st.divider()
+    st.subheader("4. Role-Based Access Control (User Management)")
+    actor = st.session_state.get("auth_user") or default_viewer_session()
+    st.caption(
+        f"Current Session: `{actor.get('username', 'demo_viewer')}` | "
+        f"Role: `{actor.get('role', 'viewer')}` | "
+        f"Auth Enforcement (`REQUIRE_AUTH`): `{auth_service.is_auth_required()}`"
+    )
+    if not auth_service.has_permission(actor.get("role"), "manage_users"):
+        st.info("Administrator login required to manage user accounts or view security audit logs.")
+    else:
+        try:
+            users = auth_service.list_user_accounts(actor_user=actor)
+            if users:
+                st.dataframe(pd.DataFrame(users), use_container_width=True, hide_index=True)
+        except (AuthServiceError, AuthorizationError) as exc:
+            render_error_state(str(exc), title="Unable to Load Users")
+
+        with st.form("admin_create_user_form"):
+            u1, u2 = st.columns(2)
+            with u1:
+                new_uname = st.text_input("Username")
+                new_dname = st.text_input("Display Name")
+            with u2:
+                new_role = st.selectbox("Role", list(VALID_ROLES))
+                new_pw = st.text_input("Initial Password (>= 6 chars)", type="password")
+            if st.form_submit_button("Create User Account", type="primary"):
+                try:
+                    created = auth_service.create_user_account(
+                        username=new_uname,
+                        display_name=new_dname,
+                        role=new_role,
+                        password=new_pw,
+                        actor_user=actor,
+                    )
+                    st.success(f"Created account `{created['username']}` (`{created['role']}`).")
+                    st.rerun()
+                except (AuthServiceError, AuthorizationError) as exc:
+                    render_error_state(str(exc), title="User Creation Failed")
+
+        st.divider()
+        st.subheader("5. Security & Operational Audit Logs")
+        try:
+            logs = audit_service.list_audit_events(actor_user=actor, limit=150)
+            if logs:
+                st.dataframe(pd.DataFrame(logs), use_container_width=True, hide_index=True)
+            else:
+                render_empty_state("No audit events recorded yet.", title="Audit Log Empty")
+        except (AuditServiceError, PermissionError) as exc:
+            render_error_state(str(exc), title="Audit Log Access Failed")
 
 
 if __name__ == "__main__":

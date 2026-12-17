@@ -68,11 +68,35 @@ ILLUSTRATIVE_SENSOR_RANGES: dict[str, SensorSpec] = {
 }
 
 
+def normalize_database_url(raw_url: str) -> str:
+    """Normalize PostgreSQL URLs to use installed psycopg v3 SQLAlchemy driver."""
+    clean = raw_url.strip()
+    if clean.startswith("postgres://"):
+        return "postgresql+psycopg://" + clean[len("postgres://") :]
+    if clean.startswith("postgresql://"):
+        return "postgresql+psycopg://" + clean[len("postgresql://") :]
+    return clean
+
+
 def get_database_url(db_path: Path | None = None) -> str:
-    """Return DATABASE_URL from env or a portable local SQLite URL."""
+    """Return DATABASE_URL from env/secrets or a portable local SQLite URL."""
     env_url = os.getenv("DATABASE_URL")
     if env_url and env_url.strip():
-        return env_url.strip()
+        return normalize_database_url(env_url)
+    if db_path is None:
+        try:
+            import streamlit as st
+
+            sec_db = st.secrets.get("database", {}) if hasattr(st, "secrets") else {}
+            sec_url = (
+                sec_db.get("url")
+                if isinstance(sec_db, dict)
+                else st.secrets.get("DATABASE_URL")
+            )
+            if isinstance(sec_url, str) and sec_url.strip():
+                return normalize_database_url(sec_url)
+        except Exception:  # noqa: BLE001 - Streamlit secrets unavailable outside app runtime
+            sec_url = None
     target = (db_path or DEFAULT_DB_PATH).resolve()
     return f"sqlite:///{target.as_posix()}"
 
