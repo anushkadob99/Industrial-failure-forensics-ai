@@ -143,6 +143,14 @@ STATUS_STYLE_MAP: dict[str, dict[str, str]] = {
         "border": "#93C5FD",
         "accent": "#1D4ED8",
     },
+    "nasa benchmark": {
+        "label": "PUBLIC BENCHMARK (NASA PCoE)",
+        "tone": "info",
+        "fg": "#1E40AF",
+        "bg": "#DBEAFE",
+        "border": "#93C5FD",
+        "accent": "#1D4ED8",
+    },
     "uploaded csv": {
         "label": "UPLOADED CSV",
         "tone": "healthy",
