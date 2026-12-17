@@ -12,7 +12,7 @@ from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.config import get_database_url
+from src.config import get_database_url, normalize_database_url
 from src.database import models as _models  # noqa: F401 - register all ORM models on Base
 from src.database.models import Base
 
@@ -59,8 +59,8 @@ def _ensure_sqlite_parent_dir(database_url: str) -> None:
 
 
 def get_engine(database_url: str | None = None) -> Engine:
-    """Return a cached, configured SQLAlchemy Engine with SQLite FK enforcement."""
-    url = database_url or get_database_url()
+    """Return a cached, configured SQLAlchemy Engine supporting SQLite and PostgreSQL."""
+    url = normalize_database_url(database_url or get_database_url())
     if _is_in_memory_sqlite(url):
         engine = create_engine(
             url, connect_args={"check_same_thread": False, "timeout": 30.0}, future=True
@@ -75,11 +75,15 @@ def get_engine(database_url: str | None = None) -> Engine:
             return cached
 
         _ensure_sqlite_parent_dir(url)
+        backend = make_url(url).get_backend_name()
         connect_args: dict[str, Any] = {}
-        if make_url(url).get_backend_name() == "sqlite":
+        engine_kwargs: dict[str, Any] = {"future": True}
+        if backend == "sqlite":
             connect_args["check_same_thread"] = False
             connect_args["timeout"] = 30.0
-        engine = create_engine(url, connect_args=connect_args, future=True)
+        else:
+            engine_kwargs["pool_pre_ping"] = True
+        engine = create_engine(url, connect_args=connect_args, **engine_kwargs)
         if engine.dialect.name == "sqlite":
             event.listen(engine, "connect", _enable_sqlite_pragmas)
         _ENGINE_CACHE[cache_key] = engine

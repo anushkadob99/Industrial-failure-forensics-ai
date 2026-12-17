@@ -32,6 +32,9 @@ EXPECTED_TABLES = {
     "investigation_evidence",
     "maintenance_records",
     "maintenance_recommendations",
+    "work_orders",
+    "app_users",
+    "audit_logs",
     "model_runs",
     "generated_reports",
 }

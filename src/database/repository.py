@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 
 from src.database.models import (
     Anomaly,
+    AppUser,
+    AuditLog,
     DataImport,
     GeneratedReport,
     Investigation,
@@ -21,6 +23,7 @@ from src.database.models import (
     MaintenanceRecord,
     ModelRun,
     SensorReading,
+    WorkOrder,
     utc_now,
 )
 
@@ -764,3 +767,187 @@ def update_recommendation(
     _commit_or_rollback(session, f"update recommendation #{recommendation_id}")
     session.refresh(rec)
     return rec
+
+
+# ---------------------------------------------------------------------------
+# Work Orders, App Users & Audit Logs
+# ---------------------------------------------------------------------------
+def create_work_order(
+    session: Session,
+    *,
+    machine_id: str,
+    title: str,
+    description: str | None = None,
+    priority: str = "Medium",
+    status: str = "Open",
+    assigned_to: str | None = None,
+    created_by: str = "system",
+    investigation_id: int | None = None,
+    recommendation_id: int | None = None,
+) -> WorkOrder:
+    """Persist a new maintenance work order."""
+    wo = WorkOrder(
+        machine_id=machine_id,
+        investigation_id=investigation_id,
+        recommendation_id=recommendation_id,
+        title=title.strip(),
+        description=description,
+        priority=priority,
+        status=status,
+        assigned_to=assigned_to.strip() if assigned_to and assigned_to.strip() else None,
+        created_by=created_by.strip() or "system",
+    )
+    session.add(wo)
+    _commit_or_rollback(session, f"create work order '{title}' for '{machine_id}'")
+    session.refresh(wo)
+    return wo
+
+
+def get_work_order(session: Session, work_order_id: int) -> WorkOrder | None:
+    """Retrieve a work order by primary key."""
+    return session.get(WorkOrder, work_order_id)
+
+
+def list_work_orders(
+    session: Session,
+    *,
+    machine_id: str | None = None,
+    status: str | None = None,
+    priority: str | None = None,
+    assigned_to: str | None = None,
+) -> list[WorkOrder]:
+    """List work orders newest first with optional filters."""
+    stmt = select(WorkOrder).order_by(WorkOrder.updated_at.desc(), WorkOrder.id.desc())
+    if machine_id is not None:
+        stmt = stmt.where(WorkOrder.machine_id == machine_id)
+    if status is not None:
+        stmt = stmt.where(WorkOrder.status == status)
+    if priority is not None:
+        stmt = stmt.where(WorkOrder.priority == priority)
+    if assigned_to is not None:
+        stmt = stmt.where(WorkOrder.assigned_to == assigned_to)
+    return list(session.scalars(stmt).all())
+
+
+def update_work_order(
+    session: Session,
+    work_order_id: int,
+    **fields: Any,
+) -> WorkOrder:
+    """Update validated status/assignment/notes fields on an existing work order."""
+    wo = get_work_order(session, work_order_id)
+    if wo is None:
+        raise RecordNotFoundError(f"Work order #{work_order_id} not found.")
+    allowed = {
+        "title",
+        "description",
+        "priority",
+        "status",
+        "assigned_to",
+        "inspection_findings",
+        "maintenance_actions",
+        "completion_notes",
+        "verified_by",
+        "verified_at",
+        "completed_at",
+    }
+    for key, value in fields.items():
+        if key not in allowed:
+            raise ValueError(f"Unsupported work order field: '{key}'")
+        setattr(wo, key, value)
+    wo.updated_at = utc_now()
+    _commit_or_rollback(session, f"update work order #{work_order_id}")
+    session.refresh(wo)
+    return wo
+
+
+def create_app_user(
+    session: Session,
+    *,
+    username: str,
+    display_name: str,
+    role: str,
+    password_hash: str,
+    active: bool = True,
+) -> AppUser:
+    """Create a user record storing only salted password hash."""
+    user = AppUser(
+        username=username.strip().lower(),
+        display_name=display_name.strip(),
+        role=role.strip().lower(),
+        password_hash=password_hash,
+        active=active,
+    )
+    session.add(user)
+    _commit_or_rollback(session, f"create user '{username}'")
+    session.refresh(user)
+    return user
+
+
+def get_app_user_by_username(session: Session, username: str) -> AppUser | None:
+    """Retrieve a user record by normalized lowercase username."""
+    stmt = select(AppUser).where(AppUser.username == username.strip().lower())
+    return session.scalar(stmt)
+
+
+def list_app_users(session: Session) -> list[AppUser]:
+    """List application users sorted alphabetically."""
+    stmt = select(AppUser).order_by(AppUser.username.asc())
+    return list(session.scalars(stmt).all())
+
+
+def update_app_user(session: Session, username: str, **fields: Any) -> AppUser:
+    """Update allowed user attributes (role, display_name, active, password_hash)."""
+    user = get_app_user_by_username(session, username)
+    if user is None:
+        raise RecordNotFoundError(f"User '{username}' not found.")
+    allowed = {"display_name", "role", "password_hash", "active"}
+    for key, value in fields.items():
+        if key not in allowed:
+            raise ValueError(f"Unsupported user update field: '{key}'")
+        setattr(user, key, value)
+    _commit_or_rollback(session, f"update user '{username}'")
+    session.refresh(user)
+    return user
+
+
+def create_audit_log(
+    session: Session,
+    *,
+    actor: str,
+    role: str,
+    action: str,
+    entity_type: str,
+    entity_id: str | None = None,
+    metadata_json: dict[str, Any] | None = None,
+) -> AuditLog:
+    """Persist an operational audit log entry."""
+    entry = AuditLog(
+        actor=actor.strip() or "anonymous",
+        role=role.strip().lower() or "viewer",
+        action=action.strip(),
+        entity_type=entity_type.strip(),
+        entity_id=str(entity_id) if entity_id is not None else None,
+        metadata_json=metadata_json,
+    )
+    session.add(entry)
+    _commit_or_rollback(session, f"record audit log '{action}'")
+    session.refresh(entry)
+    return entry
+
+
+def list_audit_logs(
+    session: Session,
+    *,
+    actor: str | None = None,
+    action: str | None = None,
+    limit: int = 200,
+) -> list[AuditLog]:
+    """List audit log records newest first."""
+    stmt = select(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+    if actor is not None:
+        stmt = stmt.where(AuditLog.actor == actor)
+    if action is not None:
+        stmt = stmt.where(AuditLog.action == action)
+    stmt = stmt.limit(limit)
+    return list(session.scalars(stmt).all())
